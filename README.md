@@ -1,4 +1,4 @@
-# ГиперВ Резерв 1.19
+# ГиперВ Резерв 1.20
 
 [![Сборка](https://github.com/ZhenyaRUS39/HvBackup/actions/workflows/build.yml/badge.svg)](https://github.com/ZhenyaRUS39/HvBackup/actions/workflows/build.yml)
 
