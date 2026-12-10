@@ -20,14 +20,13 @@ public static class ScheduleText
     public static bool IsActive(AppSettings settings) => settings.Schedule != ScheduleKind.Disabled;
 
     /// <summary>Полное описание цикла: «каждые 60 мин», «ежедневно в 03:00», «еженедельно в среду в 04:30».</summary>
-    public static string Describe(AppSettings settings) =>
-        Describe(settings.Schedule, settings.EveryMinutes, settings.Hour, settings.Minute, settings.WeeklyDay);
-
-    public static string Describe(ScheduleKind kind, int everyMinutes, int hour, int minute, int weeklyDay) => kind switch
+    public static string Describe(ScheduleSettings s) => s.Schedule switch
     {
-        ScheduleKind.EveryMinutes => $"каждые {everyMinutes} мин",
-        ScheduleKind.Daily => $"ежедневно в {hour:00}:{minute:00}",
-        ScheduleKind.Weekly => $"еженедельно в {DayIn(weeklyDay)} в {hour:00}:{minute:00}",
+        ScheduleKind.EveryMinutes => $"каждые {s.EveryMinutes} мин",
+        ScheduleKind.Daily => $"ежедневно в {s.Hour:00}:{s.Minute:00}",
+        ScheduleKind.Weekly when s.WeeklyDays.Count == 0 => "Выберите хотя бы один день недели.",
+        ScheduleKind.Weekly when s.WeeklyDays.Count == 1 => $"еженедельно в {DayIn(s.WeeklyDay)} в {s.Hour:00}:{s.Minute:00}",
+        ScheduleKind.Weekly => $"{string.Join(", ", s.WeeklyDays.Select(DayShort))} в {s.Hour:00}:{s.Minute:00}",
         _ => "выключено"
     };
 
@@ -36,7 +35,8 @@ public static class ScheduleText
     {
         ScheduleKind.EveryMinutes => $"{settings.EveryMinutes} мин",
         ScheduleKind.Daily => $"ежедн. {settings.Hour:00}:{settings.Minute:00}",
-        ScheduleKind.Weekly => $"{DayShort(settings.WeeklyDay)} {settings.Hour:00}:{settings.Minute:00}",
+        ScheduleKind.Weekly when settings.WeeklyDays.Count == 1 => $"{DayShort(settings.WeeklyDay)} {settings.Hour:00}:{settings.Minute:00}",
+        ScheduleKind.Weekly => $"{settings.WeeklyDays.Count} дн. {settings.Hour:00}:{settings.Minute:00}",
         _ => ""
     };
 

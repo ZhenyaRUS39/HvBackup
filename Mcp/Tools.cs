@@ -267,7 +267,7 @@ public static class ToolRegistry
         Description =
             "Возвращает текущее расписание копирования: общее для всех машин и, если указана машина (vm), " +
             "собственное расписание этой ВМ. Режимы: disabled (выключено), daily (ежедневно), " +
-            "every_minutes (каждые N минут), weekly (еженедельно в заданный день).",
+            "every_minutes (каждые N минут), weekly (по выбранным дням недели).",
         Method = "GET",
         Path = "/api/schedule",
         Tag = "Расписание",
@@ -281,7 +281,7 @@ public static class ToolRegistry
 
             var result = new JsonObject
             {
-                ["global"] = ScheduleToJson(settings, null)
+                ["global"] = ScheduleToJson(settings)
             };
 
             if (vm.Length > 0)
@@ -289,7 +289,7 @@ public static class ToolRegistry
                 var perVm = settings.PerVmSettings(vm);
                 result["perVm"] = perVm == null
                     ? null
-                    : ScheduleToJson(settings, perVm);
+                    : ScheduleToJson(settings.ForVm(vm));
                 result["hasOwnSchedule"] = perVm?.UseOwnSchedule == true;
             }
 
@@ -309,7 +309,7 @@ public static class ToolRegistry
             "Меняет время или периодичность копирования. Без параметра vm меняется общее расписание " +
             "для всех машин; с параметром vm — собственное расписание этой машины (остальные общие " +
             "настройки при этом не меняются). Виды расписания: disabled, daily (час и минута), " +
-            "every_minutes (интервал в минутах), weekly (день недели 0-6, час и минута). " +
+            "every_minutes (интервал в минутах), weekly (выбранные дни недели, час и минута). " +
             "Изменения сразу применяются работающей программой.",
         Method = "PUT",
         Path = "/api/schedule",
@@ -320,7 +320,13 @@ public static class ToolRegistry
             ("hour", Schema.Int("Час запуска (0-23).", null, 0, 23), false),
             ("minute", Schema.Int("Минута запуска (0-59).", null, 0, 59), false),
             ("everyMinutes", Schema.Int("Интервал в минутах для вида every_minutes.", null, 1, 43200), false),
-            ("weeklyDay", Schema.Int("День недели для вида weekly: 0 — воскресенье, 6 — суббота.", null, 0, 6), false)),
+            ("weeklyDay", Schema.Int("Один день недели. 0 — воскресенье, 6 — суббота.", null, 0, 6), false),
+            ("weeklyDays", new JsonObject
+            {
+                ["type"] = "array", ["minItems"] = 1,
+                ["items"] = Schema.Int("День недели", null, 0, 6),
+                ["description"] = "Дни запуска, например [1, 3, 5] для пн, ср, пт. Имеет приоритет над weeklyDay."
+            }, false)),
         Handler = (ctx, args, _) =>
         {
             var settings = ctx.ReloadSettings();
@@ -331,39 +337,41 @@ public static class ToolRegistry
                 return Task.FromResult(ToolResult.Fail(
                     "Неизвестный вид расписания: " + kindText + ". Допустимо: disabled, daily, every_minutes, weekly."));
 
-            var hour = Int(args, "hour", settings.Hour);
-            var minute = Int(args, "minute", settings.Minute);
-            var every = Int(args, "everyMinutes", settings.EveryMinutes);
-            var day = Int(args, "weeklyDay", settings.WeeklyDay);
+            var current = settings.ForVm(vm);
+            var days = current.WeeklyDays;
+            if (args.ContainsKey("weeklyDays"))
+            {
+                if (args["weeklyDays"] is not JsonArray { Count: > 0 } array ||
+                    array.Any(node => node is not JsonValue value || !value.TryGetValue<int>(out var day) || day is < 0 or > 6))
+                    return Task.FromResult(ToolResult.Fail("weeklyDays должен содержать хотя бы один день недели, целые числа от 0 до 6."));
+                days = array.Select(node => node!.GetValue<int>()).ToArray();
+            }
+            else if (Has(args, "weeklyDay"))
+            {
+                days = [Math.Clamp(Int(args, "weeklyDay", current.WeeklyDay), 0, 6)];
+            }
 
+            ScheduleSettings target = settings;
             if (vm.Length > 0)
             {
                 var perVm = settings.PerVmSettings(vm) ?? new VmSettings();
                 perVm.UseOwnSchedule = true;
-                perVm.Schedule = kind;
-                perVm.Hour = Math.Clamp(hour, 0, 23);
-                perVm.Minute = Math.Clamp(minute, 0, 59);
-                perVm.EveryMinutes = Math.Clamp(every, 1, 43200);
-                perVm.WeeklyDay = Math.Clamp(day, 0, 6);
                 settings.SetPerVm(vm, perVm);
+                target = perVm;
             }
-            else
-            {
-                settings.Schedule = kind;
-                settings.Hour = Math.Clamp(hour, 0, 23);
-                settings.Minute = Math.Clamp(minute, 0, 59);
-                settings.EveryMinutes = Math.Clamp(every, 1, 43200);
-                settings.WeeklyDay = Math.Clamp(day, 0, 6);
-            }
+            target.Schedule = kind;
+            target.Hour = Math.Clamp(Int(args, "hour", current.Hour), 0, 23);
+            target.Minute = Math.Clamp(Int(args, "minute", current.Minute), 0, 59);
+            target.EveryMinutes = Math.Clamp(Int(args, "everyMinutes", current.EveryMinutes), 1, 43200);
+            target.WeeklyDays = days;
 
             ctx.SaveSettings(settings);
 
-            var effective = vm.Length > 0 ? settings.ForVm(vm) : settings;
             return Task.FromResult(ToolResult.Success(new JsonObject
             {
                 ["scope"] = vm.Length > 0 ? vm : "все машины",
-                ["schedule"] = ScheduleToJson(effective, vm.Length > 0 ? settings.PerVmSettings(vm) : null),
-                ["description"] = ScheduleText.Describe(effective)
+                ["schedule"] = ScheduleToJson(target),
+                ["description"] = ScheduleText.Describe(target)
             }));
         }
     };
@@ -707,23 +715,18 @@ public static class ToolRegistry
         ["consistency"] = c.Consistency
     };
 
-    private static JsonObject ScheduleToJson(AppSettings s, VmSettings? perVm)
+    private static JsonObject ScheduleToJson(ScheduleSettings s)
     {
-        var kind = perVm?.UseOwnSchedule == true ? perVm!.Schedule : s.Schedule;
-        var hour = perVm?.UseOwnSchedule == true ? perVm!.Hour : s.Hour;
-        var minute = perVm?.UseOwnSchedule == true ? perVm!.Minute : s.Minute;
-        var every = perVm?.UseOwnSchedule == true ? perVm!.EveryMinutes : s.EveryMinutes;
-        var day = perVm?.UseOwnSchedule == true ? perVm!.WeeklyDay : s.WeeklyDay;
-
         return new JsonObject
         {
-            ["kind"] = KindName(kind),
-            ["hour"] = hour,
-            ["minute"] = minute,
-            ["everyMinutes"] = every,
-            ["weeklyDay"] = day,
-            ["weekDayName"] = ScheduleText.DayFull(day),
-            ["description"] = ScheduleText.Describe(kind, every, hour, minute, day)
+            ["kind"] = KindName(s.Schedule),
+            ["hour"] = s.Hour,
+            ["minute"] = s.Minute,
+            ["everyMinutes"] = s.EveryMinutes,
+            ["weeklyDay"] = s.WeeklyDay,
+            ["weeklyDays"] = new JsonArray(s.WeeklyDays.Select(day => (JsonNode?)day).ToArray()),
+            ["weekDayName"] = ScheduleText.DayFull(s.WeeklyDay),
+            ["description"] = ScheduleText.Describe(s)
         };
     }
 
@@ -758,6 +761,7 @@ public static class ToolRegistry
                 ["minute"] = pair.Value.Minute,
                 ["everyMinutes"] = pair.Value.EveryMinutes,
                 ["weeklyDay"] = pair.Value.WeeklyDay,
+                ["weeklyDays"] = new JsonArray(pair.Value.WeeklyDays.Select(day => (JsonNode?)day).ToArray()),
                 ["speedLimitMBps"] = pair.Value.SpeedLimitMBps,
                 ["keepCopies"] = pair.Value.KeepCopies,
                 ["mode"] = pair.Value.Mode.HasValue ? ModeName(pair.Value.Mode.Value) : null,
@@ -789,7 +793,7 @@ public static class ToolRegistry
             ["ftpPort"] = s.FtpPort,
             ["ftpUser"] = s.FtpUser,
             ["ftpRemoteDir"] = s.FtpRemoteDir,
-            ["schedule"] = ScheduleToJson(s, null),
+            ["schedule"] = ScheduleToJson(s),
             ["selectedVms"] = selected,
             ["perVm"] = perVm,
             ["settingsPath"] = SettingsStore.SettingsPath

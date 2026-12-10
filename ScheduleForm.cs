@@ -15,7 +15,7 @@ public sealed class ScheduleForm : Form
     private NumericUpDown _numEvery = null!;
     private NumericUpDown _numHour = null!;
     private NumericUpDown _numMinute = null!;
-    private ComboBox _cmbDay = null!;
+    private WeekdayPicker _days = null!;
     private Panel _pnlEvery = null!;
     private Panel _pnlDaily = null!;
     private Panel _pnlWeekly = null!;
@@ -55,7 +55,7 @@ public sealed class ScheduleForm : Form
         _root = root;
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 104));   // включение
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 114));   // периодичность
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 92));    // кто попадёт в расписание
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 112));   // кто попадёт в расписание
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));    // кнопки
 
         // ── Карточка «включение» ──
@@ -109,8 +109,8 @@ public sealed class ScheduleForm : Form
             ForeColor = Theme.Text,
             FlatStyle = FlatStyle.Flat
         };
-        _cmbKind.Items.AddRange(new object[] { "Каждые N минут", "Ежедневно в заданное время", "Еженедельно (день и время)" });
-        _cmbKind.SelectedIndexChanged += (_, _) => LayoutOptions();
+        _cmbKind.Items.AddRange(new object[] { "Каждые N минут", "Ежедневно в заданное время", "По дням недели" });
+        _cmbKind.SelectedIndexChanged += (_, _) => UpdateState();
         cardKind.Controls.Add(_cmbKind);
 
         _pnlOptions = new Panel { Location = new Point(16, 70), Size = new Size(510, 66), BackColor = Theme.Card };
@@ -144,23 +144,18 @@ public sealed class ScheduleForm : Form
         _pnlWeekly = new Panel { Size = new Size(510, 28), BackColor = Theme.Card };
         _pnlWeekly.Controls.Add(new Label
         {
-            Text = "День недели",
+            Text = "Дни недели",
             Location = new Point(0, 4),
-            Size = new Size(170, 22),
+            Size = new Size(106, 22),
             TextAlign = ContentAlignment.MiddleLeft,
             ForeColor = Theme.Text
         });
-        _cmbDay = new ComboBox
-        {
-            DropDownStyle = ComboBoxStyle.DropDownList,
-            Location = new Point(172, 2),
-            Width = 150,
-            BackColor = Theme.Card,
-            ForeColor = Theme.Text,
-            FlatStyle = FlatStyle.Flat
-        };
-        for (var i = 0; i < 7; i++) _cmbDay.Items.Add(ScheduleText.DayFull(i));
-        _pnlWeekly.Controls.Add(_cmbDay);
+        _days = new WeekdayPicker { Location = new Point(112, 2) };
+        _pnlWeekly.Controls.Add(_days);
+        _days.SelectionChanged += (_, _) => UpdateState();
+        _numHour.ValueChanged += (_, _) => UpdateState();
+        _numMinute.ValueChanged += (_, _) => UpdateState();
+        _numEvery.ValueChanged += (_, _) => UpdateState();
 
         _pnlOptions.Controls.Add(_pnlEvery);
         _pnlOptions.Controls.Add(_pnlDaily);
@@ -251,7 +246,7 @@ public sealed class ScheduleForm : Form
         _numEvery.Value = Math.Clamp(_settings.EveryMinutes, 1, 43200);
         _numHour.Value = Math.Clamp(_settings.Hour, 0, 23);
         _numMinute.Value = Math.Clamp(_settings.Minute, 0, 59);
-        _cmbDay.SelectedIndex = Math.Clamp(_settings.WeeklyDay, 0, 6);
+        _days.SelectedDays = _settings.WeeklyDays;
         UpdateState();
     }
 
@@ -263,7 +258,9 @@ public sealed class ScheduleForm : Form
         _numEvery.Enabled = enabled;
         _numHour.Enabled = enabled;
         _numMinute.Enabled = enabled;
-        _cmbDay.Enabled = enabled;
+        _days.Enabled = enabled;
+        var missingDays = enabled && CurrentKind() == ScheduleKind.Weekly && _days.SelectedDays.Count == 0;
+        if (AcceptButton is Control save) save.Enabled = !missingDays;
         LayoutOptions();
 
         if (!enabled)
@@ -278,7 +275,7 @@ public sealed class ScheduleForm : Form
         }
 
         var probe = Probe();
-        _lblSummary.Text = "Сейчас: " + ScheduleText.Describe(probe);
+        _lblSummary.Text = (missingDays ? "" : "Сейчас: ") + ScheduleText.Describe(probe);
         _lblSummary.ForeColor = Theme.Text;
         _lblNext.Text = "Следующий запуск: " +
             (new BackupScheduler(probe).ComputeNext(DateTime.Now)?.ToString("dd.MM.yyyy HH:mm") ?? "—");
@@ -295,7 +292,7 @@ public sealed class ScheduleForm : Form
         probe.EveryMinutes = (int)_numEvery.Value;
         probe.Hour = (int)_numHour.Value;
         probe.Minute = (int)_numMinute.Value;
-        probe.WeeklyDay = _cmbDay.SelectedIndex;
+        probe.WeeklyDays = _days.SelectedDays;
         return probe;
     }
 
@@ -330,19 +327,20 @@ public sealed class ScheduleForm : Form
         if (_root.RowStyles[1].Height != cardHeight)
         {
             _root.RowStyles[1].Height = cardHeight;
-            ClientSize = new Size(580, 272 + cardHeight);
+            ClientSize = new Size(580, 292 + cardHeight);
         }
     }
 
     private void ApplyValues()
     {
+        if (AcceptButton is Control { Enabled: false }) return;
         if (_switch.Checked)
         {
             _settings.Schedule = CurrentKind();
             _settings.EveryMinutes = (int)_numEvery.Value;
             _settings.Hour = (int)_numHour.Value;
             _settings.Minute = (int)_numMinute.Value;
-            _settings.WeeklyDay = _cmbDay.SelectedIndex;
+            if (_days.SelectedDays.Count > 0) _settings.WeeklyDays = _days.SelectedDays;
         }
         else
         {

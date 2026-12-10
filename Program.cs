@@ -97,7 +97,8 @@ internal static class Program
         var settings = SettingsStore.Load();
         if (args.Any(a => a.Equals("--schedule", StringComparison.OrdinalIgnoreCase)))
         {
-            settings.Schedule = ScheduleKind.Daily;
+            settings.Schedule = ScheduleKind.Weekly;
+            settings.WeeklyDays = [1, 3, 5];
             settings.Hour = 3;
             settings.Minute = 0;
             using var scheduleForm = new ScheduleForm(settings);

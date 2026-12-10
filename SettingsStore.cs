@@ -141,7 +141,6 @@ public static class SettingsStore
         s.EveryMinutes = Math.Clamp(s.EveryMinutes, 1, 60 * 24 * 30);
         s.Hour = Math.Clamp(s.Hour, 0, 23);
         s.Minute = Math.Clamp(s.Minute, 0, 59);
-        s.WeeklyDay = Math.Clamp(s.WeeklyDay, 0, 6);
         s.LogRetentionDays = Math.Clamp(s.LogRetentionDays, 0, 3650);
         if (string.IsNullOrWhiteSpace(s.BackupRoot)) s.BackupRoot = @"D:\Backups\Hyper-V";
         s.SelectedVms ??= new List<string>();
@@ -163,7 +162,6 @@ public static class SettingsStore
                 v.EveryMinutes = Math.Clamp(v.EveryMinutes, 1, 60 * 24 * 30);
                 v.Hour = Math.Clamp(v.Hour, 0, 23);
                 v.Minute = Math.Clamp(v.Minute, 0, 59);
-                v.WeeklyDay = Math.Clamp(v.WeeklyDay, 0, 6);
                 if (v.KeepCopies.HasValue) v.KeepCopies = Math.Clamp(v.KeepCopies.Value, 1, 999);
                 if (v.SpeedLimitMBps.HasValue) v.SpeedLimitMBps = Math.Clamp(v.SpeedLimitMBps.Value, 0, 100000);
                 perVm[pair.Key] = v;
