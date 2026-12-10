@@ -52,6 +52,7 @@ jobs:
           Get-ChildItem docs\screenshots\*.png | Select-Object Name,Length
 
       - name: Сохранить скриншоты в репозиторий
+        if: startsWith(github.ref, 'refs/heads/')
         shell: pwsh
         run: |
           # Скриншоты 01 и 02 — настоящие снимки, не трогаем.

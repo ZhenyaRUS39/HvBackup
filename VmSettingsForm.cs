@@ -46,12 +46,12 @@ public sealed class VmSettingsForm : Form
     private NumericUpDown _numEvery = null!;
     private NumericUpDown _numHour = null!;
     private NumericUpDown _numMinute = null!;
-    private ComboBox _cmbDay = null!;
+    private WeekdayPicker _days = null!;
+    private RowStyle _daysRow = null!;
 
     private Panel _pnlEvery = null!;
     private Panel _pnlWhen = null!;
-    private Label _lblNoDay = null!;
-    private Label _lblColon = null!;
+    private Label _lblMissingDays = null!;
 
     public VmSettingsForm(AppSettings settings, string vmName)
     {
@@ -142,15 +142,13 @@ public sealed class VmSettingsForm : Form
         };
         _cmbKind.Items.Add("каждые N минут");
         _cmbKind.Items.Add("ежедневно в HH:mm");
-        _cmbKind.Items.Add("еженедельно в день и время");
+        _cmbKind.Items.Add("По дням недели");
         _cmbKind.SelectedIndexChanged += (_, _) => UpdateState();
         AddRow(table, "", _cmbKind, null, RowCombo);
 
         _numEvery = new NumericUpDown { Minimum = 1, Maximum = 60 * 24 * 30, Value = 60, Size = new Size(76, 23), BackColor = Theme.Card, ForeColor = Theme.Text };
         _numHour = new NumericUpDown { Minimum = 0, Maximum = 23, Value = 3, Size = new Size(56, 23), BackColor = Theme.Card, ForeColor = Theme.Text };
         _numMinute = new NumericUpDown { Minimum = 0, Maximum = 59, Value = 0, Size = new Size(56, 23), BackColor = Theme.Card, ForeColor = Theme.Text };
-        _cmbDay = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Size = new Size(150, 23), BackColor = Theme.Card, ForeColor = Theme.Text, FlatStyle = FlatStyle.Flat };
-        for (int d = 0; d < 7; d++) _cmbDay.Items.Add(ScheduleText.DayFull(d));
 
         // Панели параметров расписания: позиции заданы вручную — без вложенных таблиц.
         _pnlEvery = new Panel { Dock = DockStyle.Top, Height = RowPanel, BackColor = Theme.Window, Margin = new Padding(0) };
@@ -166,25 +164,26 @@ public sealed class VmSettingsForm : Form
         _pnlEvery.Controls.Add(lblMinutes);
 
         _pnlWhen = new Panel { Dock = DockStyle.Top, Height = RowPanel, BackColor = Theme.Window, Margin = new Padding(0) };
-        _lblNoDay = HintAt("день недели не нужен");
-        _lblNoDay.Location = new Point(0, 7);
-        _lblNoDay.Size = new Size(150, 22);
-        _cmbDay.Location = new Point(0, 5);
         _numHour.Location = new Point(0, 5);
         _numMinute.Location = new Point(70, 5);
-        _lblColon = HintCenteredAt(":");
-        _lblColon.Location = new Point(58, 7);
-        _lblColon.Size = new Size(10, 22);
-        _pnlWhen.Controls.Add(_lblNoDay);
-        _pnlWhen.Controls.Add(_cmbDay);
+        var colon = HintCenteredAt(":");
+        colon.Location = new Point(58, 7);
+        _lblMissingDays = HintAt("Выберите хотя бы один день недели.");
+        _lblMissingDays.Location = new Point(134, 7);
+        _lblMissingDays.AutoSize = true;
+        _pnlWhen.Controls.Add(_lblMissingDays);
         _pnlWhen.Controls.Add(_numHour);
-        _pnlWhen.Controls.Add(_lblColon);
+        _pnlWhen.Controls.Add(colon);
         _pnlWhen.Controls.Add(_numMinute);
 
         var whenHolder = new Panel { Dock = DockStyle.Fill, Height = RowPanel, BackColor = Theme.Window, Margin = new Padding(0) };
         whenHolder.Controls.Add(_pnlEvery);
         whenHolder.Controls.Add(_pnlWhen);
         AddRow(table, "", whenHolder, null, RowPanel);
+        _days = new WeekdayPicker();
+        _days.SelectionChanged += (_, _) => UpdateState();
+        AddRow(table, "Дни недели", _days, null, RowCheck);
+        _daysRow = table.RowStyles[table.RowStyles.Count - 1];
 
         // ── Параметры копирования ──
         AddRow(table, "", SectionTitle("Параметры копирования"), null, RowSection);
@@ -265,7 +264,7 @@ public sealed class VmSettingsForm : Form
         var v = _settings.PerVmSettings(_vmName);
         _chkOwn.Checked = v != null;
 
-        var global = _settings.ForVm(_vmName);
+        ScheduleSettings schedule = v is null ? _settings : v;
 
         _txtPath.Text = v?.BackupRoot ?? "";
         _numKeep.Value = v?.KeepCopies ?? 0;
@@ -295,20 +294,21 @@ public sealed class VmSettingsForm : Form
         _chkAutoBackup.Checked = _settings.SelectedVms.Contains(_vmName, StringComparer.OrdinalIgnoreCase);
 
         _chkOwnSchedule.Checked = v?.UseOwnSchedule ?? false;
-        _cmbKind.SelectedIndex = (v?.Schedule ?? global.Schedule) switch
+        _cmbKind.SelectedIndex = schedule.Schedule switch
         {
             ScheduleKind.EveryMinutes => 0,
             ScheduleKind.Weekly => 2,
             _ => 1
         };
-        _numEvery.Value = Math.Clamp(v?.EveryMinutes ?? global.EveryMinutes, 1, 60 * 24 * 30);
-        _numHour.Value = Math.Clamp(v?.Hour ?? global.Hour, 0, 23);
-        _numMinute.Value = Math.Clamp(v?.Minute ?? global.Minute, 0, 59);
-        _cmbDay.SelectedIndex = Math.Clamp(v?.WeeklyDay ?? global.WeeklyDay, 0, 6);
+        _numEvery.Value = Math.Clamp(schedule.EveryMinutes, 1, 60 * 24 * 30);
+        _numHour.Value = Math.Clamp(schedule.Hour, 0, 23);
+        _numMinute.Value = Math.Clamp(schedule.Minute, 0, 59);
+        _days.SelectedDays = schedule.WeeklyDays;
     }
 
     private void ApplyValues()
     {
+        if (AcceptButton is Control { Enabled: false }) return;
         // Автобэкап: галочка в списке и переключатель в диалоге — одно и то же.
         var inSchedule = _settings.SelectedVms.Contains(_vmName, StringComparer.OrdinalIgnoreCase);
         if (_chkAutoBackup.Checked && !inSchedule) _settings.SelectedVms.Add(_vmName);
@@ -356,7 +356,7 @@ public sealed class VmSettingsForm : Form
             v.EveryMinutes = (int)_numEvery.Value;
             v.Hour = (int)_numHour.Value;
             v.Minute = (int)_numMinute.Value;
-            v.WeeklyDay = _cmbDay.SelectedIndex;
+            if (_days.SelectedDays.Count > 0) v.WeeklyDays = _days.SelectedDays;
 
             _settings.SetPerVm(_vmName, v);
         }
@@ -389,11 +389,12 @@ public sealed class VmSettingsForm : Form
         foreach (var c in new Control[] { _txtPath, _numKeep, _numSpeed, _cmbMode, _chkProduction, _chkKeepLocal, _txtNetwork, _txtFtpDir })
             c.Enabled = own;
 
-        var sched = _chkOwnSchedule.Checked && _chkAutoBackup.Checked;
+        _chkOwnSchedule.Enabled = own && _chkAutoBackup.Checked;
+        var sched = _chkOwnSchedule.Enabled && _chkOwnSchedule.Checked;
         _cmbKind.Enabled = sched;
 
         // Видимостью не управляем: у скрытого родителя Visible не работает надёжно.
-        // Вместо этого панель получает нулевую высоту, а список дней — нулевой размер.
+        // Вместо этого лишние строки получают нулевую высоту.
         var kind = _cmbKind.SelectedIndex;
         _pnlEvery.Height = kind == 0 ? RowPanel : 0;
         _pnlWhen.Height = kind == 0 ? 0 : RowPanel;
@@ -401,20 +402,12 @@ public sealed class VmSettingsForm : Form
         _pnlWhen.Enabled = sched;
 
         var weekly = kind == 2;
-        _cmbDay.Size = weekly ? new Size(150, 23) : Size.Empty;
-        _lblNoDay.Size = weekly ? Size.Empty : new Size(150, 22);
-        if (weekly)
-        {
-            _numHour.Location = new Point(156, 5);
-            _numMinute.Location = new Point(226, 5);
-            _lblColon.Location = new Point(214, 7);
-        }
-        else
-        {
-            _numHour.Location = new Point(0, 5);
-            _numMinute.Location = new Point(70, 5);
-            _lblColon.Location = new Point(58, 7);
-        }
+        _daysRow.Height = weekly ? RowCheck : 0;
+        _days.Visible = weekly;
+        _days.Enabled = sched;
+        var missingDays = sched && weekly && _days.SelectedDays.Count == 0;
+        _lblMissingDays.Visible = missingDays;
+        if (AcceptButton is Control save) save.Enabled = !missingDays;
     }
 
     // ─────────────────────────────── Вспомогательное ───────────────────────────────

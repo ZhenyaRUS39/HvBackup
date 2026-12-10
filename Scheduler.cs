@@ -124,6 +124,18 @@ public sealed class BackupScheduler : IDisposable
 
             if (stored is not { } next) continue;   // расписание выключено
             if (now < next) continue;              // ещё рано
+            if (next.Date < now.Date)
+            {
+                var effective = _settings.ForVm(vm);
+                if (effective.Schedule == ScheduleKind.Weekly)
+                {
+                    // После сна запускаем пропущенную копию только в выбранный день
+                    // и только когда подошло время сегодняшнего запуска.
+                    stored = ComputeNext(now.Date.AddTicks(-1), effective, vm);
+                    _nextByVm[vm] = stored;
+                    if (stored == null || now < stored) continue;
+                }
+            }
             due.Add(vm);
         }
 
@@ -178,10 +190,11 @@ public sealed class BackupScheduler : IDisposable
             case ScheduleKind.Weekly:
             {
                 var t = now.Date.AddHours(s.Hour).AddMinutes(s.Minute);
-                var delta = ((s.WeeklyDay - (int)t.DayOfWeek) + 7) % 7;
-                t = t.AddDays(delta);
-                if (t <= now) t = t.AddDays(7);
-                return t;
+                if (t <= now) t = t.AddDays(1);
+                var days = s.WeeklyDays;
+                for (var i = 0; i < 7; i++, t = t.AddDays(1))
+                    if (days.Contains((int)t.DayOfWeek)) return t;
+                return null;
             }
 
             default:

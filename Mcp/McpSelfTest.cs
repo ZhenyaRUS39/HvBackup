@@ -28,6 +28,7 @@ public static class McpSelfTest
         TestToolsList(check);
         TestSwaggerPage(check);
         TestParsers(check);
+        TestWeeklyDays(check);
         TestDispatcher(check);
         TestHost(check);
         TestHostSwitching(check);
@@ -234,6 +235,31 @@ public static class McpSelfTest
         check("режим vm_export", ToolRegistry.TryParseMode("vm_export", out var vmExport) && vmExport == CopyMode.VmExport);
         check("режим checkpoint_throttled", ToolRegistry.TryParseMode("checkpoint_throttled", out var cp) && cp == CopyMode.CheckpointThrottled);
         check("неизвестный режим отвергается", !ToolRegistry.TryParseMode("быстро", out _));
+    }
+
+    private static void TestWeeklyDays(CheckDelegate check)
+    {
+        var settings = new AppSettings { WeeklyDays = [1, 3, 5] };
+        var saves = 0;
+        var ctx = new ToolContext
+        {
+            Settings = settings, ReloadSettings = () => settings, SaveSettings = _ => saves++,
+            Jobs = new JobRunner(), Log = _ => { }
+        };
+        var setSchedule = ToolRegistry.All.Single(tool => tool.Name == "set_schedule");
+        ToolResult Set(string json) => setSchedule.Handler(ctx, JsonNode.Parse(json)!.AsObject(),
+            CancellationToken.None).GetAwaiter().GetResult();
+
+        var result = Set("""{"vm":"A","kind":"weekly","weeklyDays":[0,6],"hour":5}""");
+        check("API возвращает оба дня ВМ", result.Ok && result.Data?["schedule"]?["weeklyDays"]?.ToJsonString() == "[6,0]");
+        Set("""{"vm":"A","kind":"weekly","minute":30}""");
+        var own = settings.ForVm("A");
+        check("смена времени сохраняет дни ВМ", own.WeeklyDays.SequenceEqual([6, 0]) && own.Hour == 5 && own.Minute == 30);
+        check("изменение ВМ сохраняет общие дни", settings.WeeklyDays.SequenceEqual([1, 3, 5]));
+        check("API отклоняет пустой список и некорректный день до сохранения",
+            !Set("""{"kind":"weekly","weeklyDays":[]}""").Ok && !Set("""{"kind":"weekly","weeklyDays":[7]}""").Ok && saves == 2);
+        check("старый параметр weeklyDay задаёт один день",
+            Set("""{"kind":"weekly","weeklyDay":4}""").Ok && settings.WeeklyDays.SequenceEqual([4]));
     }
 
     /// <summary>Проверка общей обработки JSON-RPC — она работает и для stdio, и для HTTP.</summary>

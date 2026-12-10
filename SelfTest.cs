@@ -19,6 +19,7 @@ public static class SelfTest
         TestUnlimitedCopy();
         TestRotation();
         TestScheduler();
+        TestWeeklyDays();
         TestSettingsJson();
         TestPsScriptSyntax();
         TestRestoreScript();
@@ -178,6 +179,35 @@ public static class SelfTest
         var s5 = new AppSettings { Schedule = ScheduleKind.Daily, Hour = 23, Minute = 0 };
         var n5 = new BackupScheduler(s5).ComputeNext(now);
         Check("ежедневно в 23:00 → сегодня", n5 != null && n5!.Value.Date == now.Date, n5?.ToString() ?? "");
+    }
+
+    private static void TestWeeklyDays()
+    {
+        const string json = """
+            { "Schedule": 3, "Hour": 3, "WeeklyDays": [0, 1, 5], "WeeklyDay": 1,
+              "PerVm": {
+                "own": { "UseOwnSchedule": true, "Schedule": 3, "WeeklyDays": [2, 4] },
+                "legacy": { "UseOwnSchedule": true, "Schedule": 3, "WeeklyDay": 6 }
+              } }
+            """;
+        var settings = System.Text.Json.JsonSerializer.Deserialize<AppSettings>(json)!;
+        var reloaded = new AppSettings();
+        reloaded.CopyFrom(System.Text.Json.JsonSerializer.Deserialize<AppSettings>(
+            System.Text.Json.JsonSerializer.Serialize(settings))!);
+        using var scheduler = new BackupScheduler(reloaded);
+        var friday = new DateTime(2026, 12, 11, 3, 0, 0);
+        Check("пятница до назначенного времени — запуск сегодня", scheduler.ComputeNext(friday.AddSeconds(-1)) == friday);
+        Check("после пятничного запуска — воскресенье", scheduler.ComputeNext(friday) == friday.AddDays(2));
+        Check("после воскресного запуска — понедельник", scheduler.ComputeNext(friday.AddDays(2)) == friday.AddDays(3));
+        Check("ВМ со своим графиком ждёт вторника", scheduler.ComputeNextFor(friday, "own") == friday.AddDays(4));
+        Check("старый график ВМ с одним днём сохраняется", scheduler.ComputeNextFor(friday, "legacy") == friday.AddDays(1));
+        Check("в описании перечислены выбранные дни", ScheduleText.Describe(reloaded).Contains("пн, пт, вс"));
+        reloaded.SelectedVms.Add("global");
+        scheduler.Recalculate(friday.AddMinutes(-1));
+        Check("после сна в субботу пропущенная копия ждёт воскресенья",
+            scheduler.CollectDue(friday.AddDays(1)).Count == 0 && scheduler.NextRunFor("global") == friday.AddDays(2));
+        Check("в назначенное воскресенье машина попадает в очередь",
+            scheduler.CollectDue(friday.AddDays(2)).Contains("global"));
     }
 
     private static void TestSettingsJson()

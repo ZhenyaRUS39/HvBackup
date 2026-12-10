@@ -25,8 +25,35 @@ public enum ScheduleKind
     Weekly = 3
 }
 
+/// <summary>Параметры общего или индивидуального графика копирования.</summary>
+public abstract class ScheduleSettings
+{
+    public ScheduleKind Schedule { get; set; } = ScheduleKind.Daily;
+    public int EveryMinutes { get; set; } = 60;
+    public int Hour { get; set; } = 3;
+    public int Minute { get; set; }
+
+    private int _legacyDay;
+    private IReadOnlyList<int>? _weeklyDays;
+
+    // Старые файлы содержат только WeeklyDay. При наличии обоих полей список
+    // имеет приоритет независимо от порядка полей в JSON.
+    public int WeeklyDay
+    {
+        get => _weeklyDays is { Count: > 0 } ? _weeklyDays[0] : _legacyDay;
+        set => _legacyDay = Math.Clamp(value, 0, 6);
+    }
+
+    public IReadOnlyList<int> WeeklyDays
+    {
+        get => _weeklyDays ?? [_legacyDay];
+        set => _weeklyDays = value?.Where(day => day is >= 0 and <= 6).Distinct()
+            .OrderBy(day => (day + 6) % 7).ToList().AsReadOnly();
+    }
+}
+
 /// <summary>Настройки приложения (сохраняются в %ProgramData%\HvBackup\settings.json).</summary>
-public sealed class AppSettings
+public sealed class AppSettings : ScheduleSettings
 {
     /// <summary>Корневая папка для копий.</summary>
     public string BackupRoot { get; set; } = @"D:\Backups\Hyper-V";
@@ -44,17 +71,6 @@ public sealed class AppSettings
     /// Пусто — используется системная временная папка. Нужно свободное место ≈ объёму ВМ.
     /// </summary>
     public string ExportTempRoot { get; set; } = "";
-
-    public ScheduleKind Schedule { get; set; } = ScheduleKind.Daily;
-
-    /// <summary>Интервал для ScheduleKind.EveryMinutes.</summary>
-    public int EveryMinutes { get; set; } = 60;
-
-    public int Hour { get; set; } = 3;
-    public int Minute { get; set; } = 0;
-
-    /// <summary>День недели для ScheduleKind.Weekly (0 = воскресенье).</summary>
-    public int WeeklyDay { get; set; } = 0;
 
     /// <summary>Делать копию сразу при запуске программы.</summary>
     public bool RunOnStart { get; set; }
@@ -150,7 +166,7 @@ public sealed class AppSettings
         EveryMinutes = other.EveryMinutes;
         Hour = other.Hour;
         Minute = other.Minute;
-        WeeklyDay = other.WeeklyDay;
+        WeeklyDays = other.WeeklyDays;
         RunOnStart = other.RunOnStart;
         UseProductionCheckpoint = other.UseProductionCheckpoint;
         MinimizeToTray = other.MinimizeToTray;
@@ -225,7 +241,7 @@ public sealed class AppSettings
             s.EveryMinutes = v.EveryMinutes;
             s.Hour = v.Hour;
             s.Minute = v.Minute;
-            s.WeeklyDay = v.WeeklyDay;
+            s.WeeklyDays = v.WeeklyDays;
         }
         return s;
     }
@@ -243,16 +259,10 @@ public sealed class AppSettings
 /// Индивидуальные настройки одной виртуальной машины.
 /// Перекрывают общие настройки; пустые значения означают «как в общих».
 /// </summary>
-public sealed class VmSettings
+public sealed class VmSettings : ScheduleSettings
 {
     /// <summary>Использовать свой график копирования вместо общего.</summary>
     public bool UseOwnSchedule { get; set; }
-
-    public ScheduleKind Schedule { get; set; } = ScheduleKind.Daily;
-    public int EveryMinutes { get; set; } = 60;
-    public int Hour { get; set; } = 3;
-    public int Minute { get; set; }
-    public int WeeklyDay { get; set; }
 
     /// <summary>Ограничение скорости, МБ/с. null — общий лимит.</summary>
     public int? SpeedLimitMBps { get; set; }
