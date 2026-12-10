@@ -1,41 +1,34 @@
-name: Package HvBackup v1.20.0
+name: Release HvBackup v1.20.0
 on:
   push:
     branches: [codex/package-v1.20.0]
     paths: [.github/workflows/package-1.20.0.yml]
-
 permissions:
-  contents: read
-
+  contents: write
+  actions: read
 jobs:
-  package:
-    runs-on: windows-latest
+  publish:
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
-          ref: a17f62170511fa6ec8419296520b6d52eda3b553
-          persist-credentials: false
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '8.0.x'
-      - name: Собрать и проверить HvBackup 1.20.0
-        shell: pwsh
+          artifact-ids: 16374701663
+          run-id: 48490815106
+          repository: ZhenyaRUS39/HvBackup
+          github-token: ${{ github.token }}
+          merge-multiple: true
+      - name: Проверить файл и опубликовать v1.20.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ZhenyaRUS39/HvBackup
         run: |
-          $ErrorActionPreference = 'Stop'
-          dotnet publish HvBackup.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $dll = '.\bin\Release\net8.0-windows\win-x64\HvBackup.dll'
-          $version = dotnet $dll --version
-          if ($LASTEXITCODE -ne 0 -or ($version -join ' ') -notmatch '1\.20\.0\s*$') { throw "Unexpected version: $version" }
-          dotnet $dll --selftest
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Rename-Item -LiteralPath 'publish/HvBackup.exe' -NewName 'HvBackup-1.20.exe'
-          $exe = Get-Item -LiteralPath 'publish/HvBackup-1.20.exe'
-          if ($exe.VersionInfo.ProductVersion -notmatch '^1\.20\.0($|[+.-])') { throw "Unexpected EXE version: $($exe.VersionInfo.ProductVersion)" }
-          Get-FileHash -Algorithm SHA256 -LiteralPath $exe.FullName | Format-List Hash
-      - uses: actions/upload-artifact@v4
-        with:
-          name: HvBackup-1.20-win-x64
-          path: publish/HvBackup-1.20.exe
-          if-no-files-found: error
-          retention-days: 7
+          set -euo pipefail
+          echo '33cd8fcf818f085bd2f26da3bcec11e9ce56ad0e9b997f8d23689e942a7e2228  HvBackup-1.20.exe' | sha256sum --check --strict
+          comparison=$(gh api 'repos/ZhenyaRUS39/HvBackup/compare/a17f62170511fa6ec8419296520b6d52eda3b553...main' --jq '.status')
+          [[ "$comparison" == 'ahead' || "$comparison" == 'identical' ]]
+          cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
+          В окне «По расписанию» выберите «По дням недели», отметьте нужные дни и задайте время. Окно покажет дату ближайшего запуска. Для каждой виртуальной машины можно настроить свой набор дней. Старые расписания сохраняют ранее выбранный день.
+
+          Скачайте **HvBackup-1.20.exe**. Для запуска нужны Windows x64 с Hyper-V, права администратора и .NET 8 Desktop Runtime.
+          NOTES
+          gh release create v1.20.0 HvBackup-1.20.exe --repo "$GH_REPO" --target a17f62170511fa6ec8419296520b6d52eda3b553 --title "ГиперВ Резерв 1.20" --notes-file "$RUNNER_TEMP/release-notes.md" --latest
