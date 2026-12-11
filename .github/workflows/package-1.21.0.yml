@@ -1,41 +1,45 @@
-name: Package HvBackup v1.21.0
+name: Release HvBackup v1.21.0
 on:
   push:
     branches: [codex/package-v1.21.0]
     paths: [.github/workflows/package-1.21.0.yml]
-
 permissions:
-  contents: read
-
+  contents: write
+  actions: read
 jobs:
-  package:
-    runs-on: windows-latest
+  publish:
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
-          ref: aef93034be3d56c7d72463586aabfdb079728321
-          persist-credentials: false
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '8.0.x'
-      - name: Собрать и проверить HvBackup 1.21.0
-        shell: pwsh
+          artifact-ids: 16495441839
+          run-id: 48732094405
+          repository: ZhenyaRUS39/HvBackup
+          github-token: ${{ github.token }}
+          merge-multiple: true
+      - name: Проверить файл и опубликовать v1.21.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ZhenyaRUS39/HvBackup
         run: |
-          $ErrorActionPreference = 'Stop'
-          dotnet publish HvBackup.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $dll = '.\bin\Release\net8.0-windows\win-x64\HvBackup.dll'
-          $version = dotnet $dll --version
-          if ($LASTEXITCODE -ne 0 -or ($version -join ' ') -notmatch '1\.21\.0\s*$') { throw "Unexpected version: $version" }
-          dotnet $dll --selftest
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Rename-Item -LiteralPath 'publish/HvBackup.exe' -NewName 'HvBackup-1.21.exe'
-          $exe = Get-Item -LiteralPath 'publish/HvBackup-1.21.exe'
-          if ($exe.VersionInfo.ProductVersion -notmatch '^1\.21\.0($|[+.-])') { throw "Unexpected EXE version: $($exe.VersionInfo.ProductVersion)" }
-          Get-FileHash -Algorithm SHA256 -LiteralPath $exe.FullName | Format-List Hash
-      - uses: actions/upload-artifact@v4
-        with:
-          name: HvBackup-1.21-win-x64
-          path: publish/HvBackup-1.21.exe
-          if-no-files-found: error
-          retention-days: 7
+          set -euo pipefail
+          echo '05004b6e96811161bb13c87a02b4cfe4f2b9db9dfb3b6b8517f43101c71a9f70  HvBackup-1.21.exe' | sha256sum --check --strict
+          comparison=$(gh api 'repos/ZhenyaRUS39/HvBackup/compare/aef93034be3d56c7d72463586aabfdb079728321...main' --jq '.status')
+          [[ "$comparison" == 'ahead' || "$comparison" == 'identical' ]]
+          cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
+          ### Что изменилось
+
+          - У каждой виртуальной машины теперь своё правило. При обновлении прежние настройки переносятся в правила ВМ.
+          - Нажмите **«Настроить»** в строке машины или выделите её и нажмите **«Настроить бэкап»**. Выберите «Ежедневно» или «По дням недели», задайте первое время и отметьте **«Второй запуск»** для второй копии в тот же день.
+          - В журнале справа видны дата и время. Кнопка **«Настройки»** стала крупнее.
+          - Исправлены отправка копий после экспорта и ротация во всех трёх режимах. После успешной записи остаются последние N копий этой ВМ. При лимите 2 после четвёртого запуска сохраняются третья и четвёртая копии.
+          - При сбое отправки задание сообщает об ошибке и сохраняет локальную копию.
+
+          Оставляйте место ещё для одной копии. Для FTP требуются просмотр каталогов, чтение `vm-info.json`, переименование каталогов и удаление старых копий.
+
+          Если вы используете MCP или REST, указывайте `vm` при записи правил. Для второго времени используется `secondTime` в формате `HH:mm`.
+
+          Скачайте **HvBackup-1.21.exe**. Для запуска нужны Windows x64 с Hyper-V, права администратора и .NET 8 Desktop Runtime.
+          NOTES
+          gh release create v1.21.0 HvBackup-1.21.exe --repo "$GH_REPO" --target aef93034be3d56c7d72463586aabfdb079728321 --title "ГиперВ Резерв 1.21" --notes-file "$RUNNER_TEMP/release-notes.md" --latest
+
