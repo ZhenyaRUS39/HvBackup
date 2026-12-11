@@ -133,14 +133,15 @@ public static class Schema
         return result;
     }
 
-    public static JsonObject Bool(string description, bool defaultValue = false)
+    public static JsonObject Bool(string description, bool? defaultValue = false)
     {
-        return new JsonObject
+        var result = new JsonObject
         {
             ["type"] = "boolean",
-            ["description"] = description,
-            ["default"] = defaultValue
+            ["description"] = description
         };
+        if (defaultValue.HasValue) result["default"] = defaultValue.Value;
+        return result;
     }
 
     public static JsonObject Enum(string description, string[] values, string? defaultValue = null)

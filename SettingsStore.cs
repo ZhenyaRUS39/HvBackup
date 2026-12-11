@@ -134,7 +134,7 @@ public static class SettingsStore
         }
     }
 
-    private static AppSettings Normalize(AppSettings s)
+    internal static AppSettings Normalize(AppSettings s)
     {
         s.KeepCopies = Math.Clamp(s.KeepCopies, 1, 999);
         s.SpeedLimitMBps = Math.Clamp(s.SpeedLimitMBps, 0, 100000);
@@ -143,7 +143,8 @@ public static class SettingsStore
         s.Minute = Math.Clamp(s.Minute, 0, 59);
         s.LogRetentionDays = Math.Clamp(s.LogRetentionDays, 0, 3650);
         if (string.IsNullOrWhiteSpace(s.BackupRoot)) s.BackupRoot = @"D:\Backups\Hyper-V";
-        s.SelectedVms ??= new List<string>();
+        s.SelectedVms = (s.SelectedVms ?? []).Where(name => !string.IsNullOrWhiteSpace(name))
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
         s.FtpPort = Math.Clamp(s.FtpPort, 1, 65535);
         s.FtpTlsMode = Math.Clamp(s.FtpTlsMode, 0, 2);
@@ -162,12 +163,26 @@ public static class SettingsStore
                 v.EveryMinutes = Math.Clamp(v.EveryMinutes, 1, 60 * 24 * 30);
                 v.Hour = Math.Clamp(v.Hour, 0, 23);
                 v.Minute = Math.Clamp(v.Minute, 0, 59);
+                if (v.SecondRunMinutes is < 0 or >= 1440 || v.SecondRunMinutes == v.Hour * 60 + v.Minute)
+                    v.SecondRunMinutes = null;
                 if (v.KeepCopies.HasValue) v.KeepCopies = Math.Clamp(v.KeepCopies.Value, 1, 999);
                 if (v.SpeedLimitMBps.HasValue) v.SpeedLimitMBps = Math.Clamp(v.SpeedLimitMBps.Value, 0, 100000);
                 perVm[pair.Key] = v;
             }
         }
         s.PerVm = perVm;
+        // В 1.20 у отмеченной машины могло не быть собственной записи.
+        // Материализуем прежние значения до отключения общего расписания.
+        foreach (var name in s.SelectedVms) perVm.TryAdd(name, new VmSettings());
+        foreach (var name in perVm.Keys.ToArray())
+        {
+            var rule = s.CreateRule(name);
+            rule.LastRunUtc ??= s.LastRunUtc;
+            perVm[name] = rule;
+        }
+        s.Schedule = ScheduleKind.Disabled;
+        s.RunOnStart = s.NetworkEnabled = s.FtpEnabled = false;
+        s.LastRunUtc = null;
         return s;
     }
 }

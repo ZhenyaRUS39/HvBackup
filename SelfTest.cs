@@ -20,6 +20,8 @@ public static class SelfTest
         TestRotation();
         TestScheduler();
         TestWeeklyDays();
+        TestTwoRuns();
+        TestRuleMigration();
         TestSettingsJson();
         TestPsScriptSyntax();
         TestRestoreScript();
@@ -129,29 +131,86 @@ public static class SelfTest
         Directory.CreateDirectory(dir);
         try
         {
-            for (int i = 0; i < 5; i++)
-                Directory.CreateDirectory(Path.Combine(dir, DateTime.Now.AddDays(-i).ToString("yyyy-MM-dd_HH-mm-ss")));
-            Directory.CreateDirectory(Path.Combine(dir, "не-копия"));
+            var local = Path.Combine(dir, "local");
+            var remote = Path.Combine(dir, "network");
+            CreateRotationExclusions(local);
+            CreateRotationExclusions(remote);
 
-            var removed = BackupEngine.Rotate(dir, 3);
-            var copiesLeft = Directory.GetDirectories(dir)
-                .Select(d => Path.GetFileName(d)!)
-                .Count(n => n.Length >= 19 &&
-                            DateTime.TryParseExact(n[..19], "yyyy-MM-dd_HH-mm-ss", null, System.Globalization.DateTimeStyles.None, out _));
-            Check("удалено лишних копий", removed == 2, $"удалено {removed}");
-            Check("осталось нужное количество копий", copiesLeft == 3, $"осталось {copiesLeft}");
-            Check("посторонние папки не тронуты", Directory.Exists(Path.Combine(dir, "не-копия")));
-            var newest = Directory.GetDirectories(dir)
-                .Select(d => Path.GetFileName(d)!)
-                .Where(n => n.Length >= 19)
-                .OrderByDescending(n => n, StringComparer.Ordinal)
-                .First();
-            Check("сохранены самые новые", newest.StartsWith(DateTime.Now.ToString("yyyy-MM-dd")), newest);
+            for (int i = 1; i <= 4; i++)
+            {
+                var name = $"2026-01-01_{i:00}-00-00";
+                var source = CreateRotationCopy(local, name, mode: (CopyMode)(i % 3));
+                NetworkShare.MirrorAsync(source, Path.Combine(remote, name), 0, null, CancellationToken.None)
+                    .GetAwaiter().GetResult();
+                var expected = i > 2 ? 1 : 0;
+                var removed = BackupEngine.Rotate(local, 2, "VM");
+                var removedRemote = NetworkShare.Rotate(remote, 2, "VM");
+                Check($"локально и в сетевой папке после запуска {i} остались последние копии",
+                    removed == expected && removedRemote == expected &&
+                    HasLatestRotationCopies(local, i) && HasLatestRotationCopies(remote, i));
+            }
+
+            var cancelled = Path.Combine(remote, "2026-01-01_05-00-00");
+            try
+            {
+                NetworkShare.MirrorAsync(CreateRotationCopy(local, "2026-01-01_05-00-00"), cancelled,
+                    0, null, new CancellationToken(true)).GetAwaiter().GetResult();
+                Check("отмена сетевого копирования", false);
+            }
+            catch (OperationCanceledException)
+            {
+                Check("отменённая сетевая копия не вытесняет готовые",
+                    !Directory.Exists(cancelled) && HasLatestRotationCopies(remote, 4));
+            }
+            Check("при снижении лимита остаётся хотя бы одна копия", BackupEngine.Rotate(local, 0, "VM") == 2 &&
+                Directory.Exists(Path.Combine(local, "2026-01-01_05-00-00")));
         }
         finally
         {
             try { Directory.Delete(dir, true); } catch { }
         }
+    }
+
+    private static string CreateRotationCopy(string root, string name, string vmName = "VM", CopyMode mode = CopyMode.HotExport)
+    {
+        var folder = Path.Combine(root, name);
+        var checkpoint = mode == CopyMode.CheckpointThrottled;
+        var diskDir = Directory.CreateDirectory(Path.Combine(folder, checkpoint ? "Disks" : "Virtual Hard Disks"));
+        var diskPath = Path.Combine(diskDir.FullName, "VM.vhdx");
+        File.WriteAllText(diskPath, name);
+        var disks = checkpoint ? new[] { new { file = "VM.vhdx", sizeBytes = new FileInfo(diskPath).Length } } : null;
+        File.WriteAllText(Path.Combine(folder, "vm-info.json"), System.Text.Json.JsonSerializer.Serialize(
+            new { vmName, mode = mode.ToString(), disks, appVersion = "1.20.0" }));
+        return folder;
+    }
+
+    private static void CreateRotationExclusions(string root)
+    {
+        Directory.CreateDirectory(Path.Combine(root, "2027-01-01_00-00-00"));
+        CreateRotationCopy(root, "2025-01-01_00-00-00-архив");
+        File.WriteAllText(Path.Combine(root, "2027-01-02_00-00-00"), "не копия");
+        CreateRotationCopy(root, "2027-01-04_00-00-00", "другая ВМ");
+        var broken = Directory.CreateDirectory(Path.Combine(root, "2027-01-05_00-00-00", "Disks"));
+        File.WriteAllText(Path.Combine(broken.FullName, "VM.vhdx"), "partial");
+        File.WriteAllText(Path.Combine(broken.Parent!.FullName, "vm-info.json"),
+            """{"vmName":"VM","mode":"CheckpointThrottled","disks":[{"file":"VM.vhdx","sizeBytes":512}]}""");
+        var incomplete = Directory.CreateDirectory(Path.Combine(root, "2027-01-03_00-00-00"));
+        File.WriteAllText(Path.Combine(incomplete.FullName, "vm-info.json"), """{"vmName":"VM"}""");
+    }
+
+    private static bool HasLatestRotationCopies(string root, int latest)
+    {
+        var expected = Enumerable.Range(Math.Max(1, latest - 1), Math.Min(2, latest))
+            .Select(i => $"2026-01-01_{i:00}-00-00").ToArray();
+        return Directory.GetDirectories(root, "2026-*").Select(d => Path.GetFileName(d)).Order().SequenceEqual(expected)
+            && expected.All(n => File.Exists(Path.Combine(root, n, "Virtual Hard Disks", "VM.vhdx")) ||
+                File.Exists(Path.Combine(root, n, "Disks", "VM.vhdx")))
+            && Directory.Exists(Path.Combine(root, "2027-01-01_00-00-00"))
+            && Directory.Exists(Path.Combine(root, "2027-01-03_00-00-00"))
+            && Directory.Exists(Path.Combine(root, "2027-01-04_00-00-00"))
+            && Directory.Exists(Path.Combine(root, "2027-01-05_00-00-00"))
+            && Directory.Exists(Path.Combine(root, "2025-01-01_00-00-00-архив"))
+            && File.Exists(Path.Combine(root, "2027-01-02_00-00-00"));
     }
 
     private static void TestScheduler()
@@ -160,31 +219,31 @@ public static class SelfTest
         var now = new DateTime(2026, 11, 25, 12, 30, 0, DateTimeKind.Local);
 
         var s1 = new AppSettings { Schedule = ScheduleKind.Disabled };
-        Check("выключено — нет следующего запуска", new BackupScheduler(s1).ComputeNext(now) == null);
+        Check("выключено — нет следующего запуска", BackupScheduler.NextScheduledTime(now, s1) == null);
 
         var s2 = new AppSettings { Schedule = ScheduleKind.EveryMinutes, EveryMinutes = 60 };
-        var n2 = new BackupScheduler(s2).ComputeNext(now);
+        var n2 = BackupScheduler.NextScheduledTime(now, s2);
         Check("каждые 60 минут", n2 != null && Math.Abs((n2!.Value - now).TotalMinutes - 60) < 1, n2?.ToString() ?? "");
 
         var s3 = new AppSettings { Schedule = ScheduleKind.Daily, Hour = 3, Minute = 0 };
-        var n3 = new BackupScheduler(s3).ComputeNext(now);
+        var n3 = BackupScheduler.NextScheduledTime(now, s3);
         Check("ежедневно в 03:00 → следующий день", n3 != null && n3!.Value.Date == now.Date.AddDays(1).Date && n3.Value.Hour == 3,
             n3?.ToString() ?? "");
 
         var s4 = new AppSettings { Schedule = ScheduleKind.Weekly, WeeklyDay = (int)DayOfWeek.Wednesday, Hour = 4, Minute = 30 };
-        var n4 = new BackupScheduler(s4).ComputeNext(now);
+        var n4 = BackupScheduler.NextScheduledTime(now, s4);
         Check("еженедельно в среду 04:30", n4 != null && n4!.Value.DayOfWeek == DayOfWeek.Wednesday && n4.Value.Hour == 4,
             n4?.ToString() ?? "");
 
         var s5 = new AppSettings { Schedule = ScheduleKind.Daily, Hour = 23, Minute = 0 };
-        var n5 = new BackupScheduler(s5).ComputeNext(now);
+        var n5 = BackupScheduler.NextScheduledTime(now, s5);
         Check("ежедневно в 23:00 → сегодня", n5 != null && n5!.Value.Date == now.Date, n5?.ToString() ?? "");
     }
 
     private static void TestWeeklyDays()
     {
         const string json = """
-            { "Schedule": 3, "Hour": 3, "WeeklyDays": [0, 1, 5], "WeeklyDay": 1,
+            { "Schedule": 3, "Hour": 3, "WeeklyDays": [0, 1, 5], "WeeklyDay": 1, "SelectedVms": ["global"],
               "PerVm": {
                 "own": { "UseOwnSchedule": true, "Schedule": 3, "WeeklyDays": [2, 4] },
                 "legacy": { "UseOwnSchedule": true, "Schedule": 3, "WeeklyDay": 6 }
@@ -192,22 +251,87 @@ public static class SelfTest
             """;
         var settings = System.Text.Json.JsonSerializer.Deserialize<AppSettings>(json)!;
         var reloaded = new AppSettings();
-        reloaded.CopyFrom(System.Text.Json.JsonSerializer.Deserialize<AppSettings>(
-            System.Text.Json.JsonSerializer.Serialize(settings))!);
+        reloaded.CopyFrom(SettingsStore.Normalize(System.Text.Json.JsonSerializer.Deserialize<AppSettings>(
+            System.Text.Json.JsonSerializer.Serialize(settings))!));
         using var scheduler = new BackupScheduler(reloaded);
         var friday = new DateTime(2026, 12, 11, 3, 0, 0);
-        Check("пятница до назначенного времени — запуск сегодня", scheduler.ComputeNext(friday.AddSeconds(-1)) == friday);
-        Check("после пятничного запуска — воскресенье", scheduler.ComputeNext(friday) == friday.AddDays(2));
-        Check("после воскресного запуска — понедельник", scheduler.ComputeNext(friday.AddDays(2)) == friday.AddDays(3));
+        Check("пятница до назначенного времени — запуск сегодня", scheduler.ComputeNextFor(friday.AddSeconds(-1), "global") == friday);
+        Check("после пятничного запуска — воскресенье", scheduler.ComputeNextFor(friday, "global") == friday.AddDays(2));
+        Check("после воскресного запуска — понедельник", scheduler.ComputeNextFor(friday.AddDays(2), "global") == friday.AddDays(3));
         Check("ВМ со своим графиком ждёт вторника", scheduler.ComputeNextFor(friday, "own") == friday.AddDays(4));
         Check("старый график ВМ с одним днём сохраняется", scheduler.ComputeNextFor(friday, "legacy") == friday.AddDays(1));
-        Check("в описании перечислены выбранные дни", ScheduleText.Describe(reloaded).Contains("пн, пт, вс"));
-        reloaded.SelectedVms.Add("global");
+        Check("в описании перечислены выбранные дни", ScheduleText.Describe(reloaded.ForVm("global")).Contains("пн, пт, вс"));
         scheduler.Recalculate(friday.AddMinutes(-1));
         Check("после сна в субботу пропущенная копия ждёт воскресенья",
             scheduler.CollectDue(friday.AddDays(1)).Count == 0 && scheduler.NextRunFor("global") == friday.AddDays(2));
         Check("в назначенное воскресенье машина попадает в очередь",
             scheduler.CollectDue(friday.AddDays(2)).Contains("global"));
+    }
+
+    private static void TestTwoRuns()
+    {
+        var settings = System.Text.Json.JsonSerializer.Deserialize<AppSettings>("""
+            { "SelectedVms": ["VM"], "PerVm": { "VM": {
+                "UseOwnSchedule": true, "Schedule": 3, "WeeklyDays": [1, 5],
+                "Hour": 3, "Minute": 15, "SecondRunMinutes": 1110
+            } } }
+            """)!;
+        var morning = new DateTime(2026, 12, 11, 3, 15, 0);
+        var evening = morning.Date.AddHours(18).AddMinutes(30);
+        using var scheduler = new BackupScheduler(settings);
+        scheduler.Recalculate(morning.AddSeconds(-1));
+        Check("пятница, первый запуск", scheduler.CollectDue(morning).SequenceEqual(["VM"]));
+        scheduler.Recalculate(morning);
+        Check("вечерний запуск в ту же пятницу", scheduler.NextRunFor("VM") == evening &&
+            scheduler.CollectDue(evening.AddSeconds(-1)).Count == 0 && scheduler.CollectDue(evening).SequenceEqual(["VM"]));
+        Check("после второй копии — утро понедельника", scheduler.ComputeNextFor(evening, "VM") == morning.AddDays(3));
+        Check("в списке видны оба времени", ScheduleText.Badge(settings.ForVm("VM")).Contains("18:30"));
+        var rule = settings.CreateRule("VM");
+        rule.Schedule = ScheduleKind.Daily;
+        rule.SecondRunMinutes = 0;
+        settings.SetPerVm("VM", rule);
+        Check("полночь раньше первого поля", scheduler.ComputeNextFor(morning, "VM") == morning.Date.AddDays(1));
+        Check("после полуночи в тот же день", scheduler.ComputeNextFor(morning.Date, "VM") == morning);
+        rule.SecondRunMinutes = 195;
+        Check("одинаковые времена не дублируются", rule.RunTimes().Length == 1);
+        Check("без правила нет запуска", scheduler.ComputeNextFor(morning, "другая") == null);
+    }
+
+    private static void TestRuleMigration()
+    {
+        var legacy = new AppSettings
+        {
+            SelectedVms = ["A", "a", "B"], Schedule = ScheduleKind.Weekly, WeeklyDays = [2, 6],
+            Hour = 5, Minute = 45, RunOnStart = true, KeepCopies = 8, Mode = CopyMode.VmExport,
+            NetworkEnabled = true, NetworkPath = @"\\nas\vm", FtpEnabled = true,
+            FtpHost = "ftp.example.org", FtpRemoteDir = "/VM", KeepLocalCopy = false
+        };
+        legacy.SetPerVm("B", new VmSettings { BackupRoot = @"E:\VM", KeepCopies = 2 });
+        var settings = SettingsStore.Normalize(legacy);
+        var a = settings.ForVm("a");
+        var b = settings.ForVm("B");
+        Check("при обновлении отмеченные ВМ получают собственные правила",
+            settings.SelectedVms.Count == 2 && settings.PerVm.Count == 2 && a.KeepCopies == 8 &&
+            a.Schedule == ScheduleKind.Weekly && a.WeeklyDays.SequenceEqual([2, 6]) && a.Hour == 5 && a.Minute == 45);
+        Check("сохраняются запуск при старте и обе удалённые копии",
+            a.RunOnStart && a.NetworkEnabled && a.NetworkPath == @"\\nas\vm" &&
+            a.FtpEnabled && a.FtpRemoteDir == "/VM" && !a.KeepLocalCopy);
+        Check("частично заданное правило сохраняет папку и собственный лимит",
+            b.BackupRoot == @"E:\VM" && b.KeepCopies == 2 && b.Mode == CopyMode.VmExport &&
+            b.Hour == 5 && b.Minute == 45 && b.WeeklyDays.SequenceEqual([2, 6]));
+        settings.PerVm["A"].SecondRunMinutes = 1125;
+        settings.SetAutoBackup("a", false);
+        settings.SetAutoBackup("C", true);
+        var saved = System.Text.Json.JsonSerializer.Serialize(settings);
+        var loaded = SettingsStore.Normalize(System.Text.Json.JsonSerializer.Deserialize<AppSettings>(saved)!);
+        loaded.SetAutoBackup("A", true);
+        Check("выключение и повторное включение сохраняет два времени только у выбранной ВМ",
+            loaded.ForVm("A").RunTimes().SequenceEqual([345, 1125]) &&
+            loaded.ForVm("B").RunTimes().SequenceEqual([345]));
+        var c = loaded.ForVm("C");
+        Check("добавленная позже ВМ не получает старые автоматические задания",
+            !c.NetworkEnabled && !c.FtpEnabled && !c.RunOnStart && c.Schedule == ScheduleKind.Daily &&
+            c.RunTimes().SequenceEqual([180]));
     }
 
     private static void TestSettingsJson()
@@ -362,8 +486,8 @@ public static class SelfTest
         list.Columns.Add("⚙", 30);
         list.Columns.Add("Расписание", 80);
 
-        var settings = new AppSettings { Schedule = ScheduleKind.Daily, Hour = 3, Minute = 0 };
-
+        var settings = new AppSettings();
+        settings.SetAutoBackup("VM-1", true);
         MainForm.ApplyScheduleBadges(list, settings);
         Check("пустой список не вызывает ошибок", list.Items.Count == 0);
 
@@ -383,13 +507,12 @@ public static class SelfTest
         MainForm.ApplyScheduleBadges(list, settings);
         Check("у машины без галочки надпись очищается", item.SubItems[3].Text == "");
 
-        settings.Schedule = ScheduleKind.Disabled;
+        settings.PerVm["VM-1"].Schedule = ScheduleKind.Disabled;
         item.Checked = true;
         MainForm.ApplyScheduleBadges(list, settings);
         Check("при выключенном расписании значок снимается", item.SubItems[3].Text == "" && item.ImageIndex == -1);
 
         // У машины со своим графиком показывается именно он.
-        settings.Schedule = ScheduleKind.Daily;
         settings.SetPerVm("VM-1", new VmSettings
         {
             UseOwnSchedule = true,
@@ -563,7 +686,7 @@ public static class SelfTest
         };
 
         var plain = s.ForVm("VM-A");
-        Check("без индивидуальных настроек действуют общие",
+        Check("исходные параметры хранения для новой ВМ",
             plain.SpeedLimitMBps == 100 && plain.KeepCopies == 3 && plain.BackupRoot == @"D:\Backups\Hyper-V");
 
         s.SetPerVm("VM-A", new VmSettings
@@ -597,11 +720,11 @@ public static class SelfTest
 
         var other = s.ForVm("VM-B");
         Check("другие машины не затронуты",
-            other.SpeedLimitMBps == 100 && other.KeepCopies == 3 && other.Schedule == ScheduleKind.Daily);
+            other.SpeedLimitMBps == 100 && other.KeepCopies == 3 && other.Schedule == ScheduleKind.Disabled);
 
         s.SetPerVm("VM-C", new VmSettings());
         var c = s.ForVm("VM-C");
-        Check("пустые значения не перекрывают общие",
+        Check("для незаполненных полей применены исходные значения",
             c.SpeedLimitMBps == 100 && c.BackupRoot == @"D:\Backups\Hyper-V" && c.Schedule == ScheduleKind.Daily);
 
         s.SetPerVm("VM-A", null);
@@ -635,11 +758,12 @@ public static class SelfTest
             WeeklyDay = (int)DayOfWeek.Wednesday
         });
 
+        SettingsStore.Normalize(s);
         var scheduler = new BackupScheduler(s);
         var now = new DateTime(2026, 11, 25, 10, 0, 0);   // среда
 
         var a = scheduler.ComputeNextFor(now, "VM-A");
-        Check("у машины без своих настроек — общий график",
+        Check("старый график перенесён в правило ВМ",
             a != null && a.Value == new DateTime(2026, 11, 26, 3, 0, 0), a?.ToString() ?? "");
 
         var b = scheduler.ComputeNextFor(now, "VM-B");
@@ -648,11 +772,12 @@ public static class SelfTest
 
         s.Schedule = ScheduleKind.Disabled;
         var b2 = scheduler.ComputeNextFor(now, "VM-B");
-        Check("свой график работает при выключенном общем",
+        Check("индивидуальный график сохраняется после переноса",
             b2 != null && b2.Value == new DateTime(2026, 12, 2, 4, 30, 0), b2?.ToString() ?? "");
 
-        var a2 = scheduler.ComputeNextFor(now, "VM-A");
-        Check("без своего графика машина выключена", a2 == null);
+        Check("перенесённое правило независимо от корневых настроек", scheduler.ComputeNextFor(now, "VM-A") == a);
+        s.SetPerVm("VM-A", null);
+        Check("без своего графика машина выключена", scheduler.ComputeNextFor(now, "VM-A") == null);
     }
 
     /// <summary>
@@ -681,6 +806,7 @@ public static class SelfTest
             Minute = 0
         });
         s.SelectedVms.Add("VM-B");
+        SettingsStore.Normalize(s);
 
         var scheduler = new BackupScheduler(s);
         scheduler.Recalculate(start);
@@ -728,7 +854,7 @@ public static class SelfTest
             EveryMinutes = 30,
             SelectedVms = new List<string> { "VM-C" }
         };
-        var scheduler2 = new BackupScheduler(s2);
+        var scheduler2 = new BackupScheduler(SettingsStore.Normalize(s2));
         scheduler2.Recalculate(new DateTime(2026, 11, 27, 10, 0, 0));
         Check("интервал: первый запуск через 30 минут",
             scheduler2.NextRunFor("VM-C") == new DateTime(2026, 11, 27, 10, 30, 0),
@@ -739,7 +865,7 @@ public static class SelfTest
             scheduler2.CollectDue(new DateTime(2026, 11, 27, 10, 30, 0)).Count == 1);
 
         // Выключенное расписание не запускается никогда.
-        s.Schedule = ScheduleKind.Disabled;
+        s.PerVm["VM-A"].Schedule = ScheduleKind.Disabled;
         scheduler.Recalculate(new DateTime(2026, 11, 27, 2, 0, 0));
         Check("выключенное расписание не срабатывает",
             scheduler.CollectDue(new DateTime(2026, 11, 27, 3, 0, 0)).Count == 0);
@@ -1040,15 +1166,17 @@ public static class SelfTest
         // Счётчик копий у машины — те же папки, что и в окне восстановления.
         var root = Path.Combine(Path.GetTempPath(), "hvcount-" + Guid.NewGuid().ToString("N")[..8]);
         var vmFolder = Path.Combine(root, "Счётчик-ВМ");
-        Directory.CreateDirectory(Path.Combine(vmFolder, "2026-11-27_10-00-00"));
-        Directory.CreateDirectory(Path.Combine(vmFolder, "2026-11-26_10-00-00"));
+        CreateRotationCopy(vmFolder, "2026-11-27_10-00-00", "Счётчик-ВМ");
+        CreateRotationCopy(vmFolder, "2026-11-26_10-00-00", "Счётчик-ВМ");
+        CreateRotationExclusions(vmFolder);
+        CreateRotationCopy(vmFolder, "2026-11-28_10-00-00.partial-abc", "Счётчик-ВМ");
         Directory.CreateDirectory(Path.Combine(vmFolder, "не-копия"));
 
         try
         {
             var settings = new AppSettings { BackupRoot = root };
             var (copies, last) = MainForm.BackupStats(settings, "Счётчик-ВМ");
-            Check("копии посчитаны по папкам копий", copies == 2, copies.ToString());
+            Check("счётчик учитывает только готовые копии для ротации", copies == 2, copies.ToString());
             Check("самая свежая копия определена", last == "27.11.2026 10:00", last);
 
             var (none, dash) = MainForm.BackupStats(settings, "Нет-Такой-ВМ");
@@ -1144,7 +1272,7 @@ public static class SelfTest
             second.PerVmSettings("VM-2") != first.PerVmSettings("VM-2"));
         Check("эффективные настройки учитывают индивидуальные",
             first.ForVm("VM-2").SpeedLimitMBps == 15);
-        Check("общие настройки не задеты индивидуальными",
+        Check("правила других ВМ не изменились",
             first.ForVm("VM-3").SpeedLimitMBps == 0);
     }
 
@@ -1195,6 +1323,12 @@ public static class SelfTest
     private static void TestFtpLoopback()
     {
         AppLog.Out("FTP-клиент на локальном тестовом сервере");
+        var listing = FtpClient.ParseListing(
+            "type=cdir; .\ntype=pdir; ..\nType=dir; VM; node=1\n" +
+            "drwxr-xr-x 2 owner group 4096 Jan  1 00:00 Virtual Hard Disks");
+        Check("FTP отличает каталоги от служебных записей и сохраняет полные имена",
+            listing.Count == 2 && listing.All(e => e.IsDirectory) &&
+            listing[0].Name == "VM; node=1" && listing[1].Name == "Virtual Hard Disks");
         var dir = Path.Combine(Path.GetTempPath(), "hvftp-" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(dir);
         MiniFtpServer? server = null;
@@ -1231,6 +1365,38 @@ public static class SelfTest
             ftp.DeleteDirectoryAsync("/backup/VM/2026-01-01_00-00-00").GetAwaiter().GetResult();
             Check("удалённая копия удалена",
                 !Directory.Exists(Path.Combine(dir, "backup", "VM", "2026-01-01_00-00-00")));
+
+            var remote = Path.Combine(dir, "backup", "VM");
+            CreateRotationExclusions(remote);
+            var settings = new AppSettings
+            {
+                KeepCopies = 2, KeepLocalCopy = false, FtpEnabled = true,
+                FtpHost = "127.0.0.1", FtpPort = server.Port, SpeedLimitMBps = 0
+            };
+            var engine = new BackupEngine(settings, _ => { }, _ => { });
+            var vm = new VmInfo { Name = "VM" };
+            var local = Path.Combine(dir, "local");
+            for (int i = 1; i <= 4; i++)
+            {
+                var folder = CreateRotationCopy(local, $"2026-01-01_{i:00}-00-00", mode: (CopyMode)(i % 3));
+                engine.CompleteCopyAsync(vm, new BackupResult { Folder = folder }, CancellationToken.None)
+                    .GetAwaiter().GetResult();
+                Check($"FTP после запуска {i} хранит только последние копии",
+                    !Directory.Exists(folder) && HasLatestRotationCopies(remote, i));
+            }
+            server.RejectUploadName = "VM.vhdx";
+            var failed = CreateRotationCopy(local, "2026-01-01_05-00-00");
+            var failedResult = new BackupResult { Folder = failed };
+            engine.CompleteCopyAsync(vm, failedResult, CancellationToken.None)
+                .GetAwaiter().GetResult();
+            Check("ошибка FTP видна в результате задания", !failedResult.Ok && failedResult.Error.Length > 0);
+            Check("ошибка FTP сохраняет локальную и обе предыдущие удалённые копии",
+                Directory.Exists(failed) && HasLatestRotationCopies(remote, 4));
+            server.RejectUploadName = null;
+            engine.CompleteCopyAsync(vm, new BackupResult { Folder = failed }, CancellationToken.None)
+                .GetAwaiter().GetResult();
+            Check("после ошибки FTP загрузка и ротация возобновляются",
+                !Directory.Exists(failed) && HasLatestRotationCopies(remote, 5));
         }
         catch (Exception ex)
         {

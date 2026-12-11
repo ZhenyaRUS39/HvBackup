@@ -8,7 +8,7 @@ namespace HvBackup;
 
 public sealed class MainForm : Form
 {
-    /// <summary>Колонка со значком-шестерёнкой (индивидуальные настройки ВМ).</summary>
+    /// <summary>Колонка с кнопкой настройки правила ВМ.</summary>
     private const int ColGear = 1;
 
     /// <summary>Колонка со значком восстановления (копии этой машины).</summary>
@@ -32,7 +32,6 @@ public sealed class MainForm : Form
     private Label _lblVolume = null!;
     private TextBox _txtLog = null!;
     private RoundedButton _btnBackup = null!;
-    private RoundedButton _btnSchedule = null!;
     private RoundedButton _btnStop = null!;
     private RoundedButton _btnRefresh = null!;
     private RoundedButton _btnRestore = null!;
@@ -47,6 +46,7 @@ public sealed class MainForm : Form
     private Label _lblSubtitle = null!;
 
     private CancellationTokenSource? _cts;
+    private readonly bool _preview;
     private bool _busy;
     private bool _reallyExit;
 
@@ -59,17 +59,19 @@ public sealed class MainForm : Form
     /// <summary>Ворота обновлений прогресса — отбрасывают поздние сообщения завершённого запуска.</summary>
     private readonly ProgressGate _progressGate = new();
 
-    public MainForm(AppSettings settings)
+    public MainForm(AppSettings settings, bool preview = false)
     {
+        _preview = preview;
         _settings = settings;
         _mcp = new McpHost(_settings);
         _scheduler = new BackupScheduler(_settings);
-        _scheduler.Due += vms => BeginInvoke(new Action(() => StartBackupFor(vms)));
+        _scheduler.Due += StartBackupFor;
 
         Theme.Init();
         BuildUi();
+        if (_preview) return;
         AppLog.Logged += OnLog;
-        _scheduler.Start();
+        _scheduler.Start(() => _busy);
         UpdateStatus();
         StartSettingsWatcher();
         ApplyMcpSettings();
@@ -147,6 +149,7 @@ public sealed class MainForm : Form
         {
             var loaded = SettingsStore.Load();
             _settings.CopyFrom(loaded);
+            SyncVmSelection();
             _scheduler.Recalculate();
             ApplyMcpSettings();
             UpdateScheduleBadges();
@@ -183,10 +186,10 @@ public sealed class MainForm : Form
             ContextMenuStrip = new ContextMenuStrip()
         };
         _tray.ContextMenuStrip.Items.Add("Показать окно", null, (_, _) => RestoreFromTray());
-        _tray.ContextMenuStrip.Items.Add("Сделать копию (выделенной машины)", null, (_, _) => StartBackup(scheduled: false));
+        _tray.ContextMenuStrip.Items.Add("Сделать копию (выделенной машины)", null, (_, _) => StartBackup());
         _tray.ContextMenuStrip.Items.Add("Восстановление из иных источников…", null, (_, _) => ShowRestore());
         _traySchedule = new ToolStripMenuItem("Расписание: —");
-        _traySchedule.Click += (_, _) => ShowSchedule();
+        _traySchedule.Click += (_, _) => RestoreFromTray();
         _tray.ContextMenuStrip.Items.Add(_traySchedule);
         _trayMcp = new ToolStripMenuItem("MCP-сервер: выключен");
         _trayMcp.Click += (_, _) => OpenMcpSwagger();
@@ -232,7 +235,15 @@ public sealed class MainForm : Form
         _btnRefresh = new RoundedButton { Text = "Обновить", Glyph = "refresh", Size = new Size(120, 34) };
         _btnRefresh.Click += (_, _) => _ = RefreshVmsAsync();
 
-        var btnSettings = new RoundedButton { Text = "Настройки…", Glyph = "settings", Size = new Size(126, 34) };
+        var btnSettings = new RoundedButton
+        {
+            Text = "Настройки",
+            Glyph = "settings",
+            Size = new Size(158, 42),
+            Font = Theme.BodyBold,
+            Bold = true,
+            Appearance = RoundedButton.ButtonKind.Accent
+        };
         btnSettings.Click += (_, _) => ShowSettings();
 
         var btnFolder = new RoundedButton { Text = "Папка копий", Glyph = "folder", Size = new Size(132, 34) };
@@ -243,7 +254,7 @@ public sealed class MainForm : Form
 
         // Общий путь восстановления: копии не из карточки выбранной машины,
         // а из любых источников — своей папки, сетевой папки, архива.
-        _btnRestore = new RoundedButton { Text = "Восстановление из иных источников…", Glyph = "restore", Size = new Size(272, 34) };
+        _btnRestore = new RoundedButton { Text = "Восстановить из папки…", Glyph = "restore", Size = new Size(212, 34) };
         _btnRestore.Click += (_, _) => ShowRestore();
 
         var tools = new FlowLayoutPanel
@@ -251,11 +262,13 @@ public sealed class MainForm : Form
             Dock = DockStyle.Right,
             FlowDirection = FlowDirection.RightToLeft,
             WrapContents = false,
-            Width = 800,
+            Width = 780,
             Height = 40,
             BackColor = Theme.Window,
             Padding = new Padding(0, 4, 0, 0)
         };
+        foreach (var button in new[] { _btnRestore, btnLog, btnFolder, _btnRefresh })
+            button.Margin = new Padding(3, 7, 3, 3);
         tools.Controls.Add(_btnRestore);
         tools.Controls.Add(btnLog);
         tools.Controls.Add(btnFolder);
@@ -292,8 +305,8 @@ public sealed class MainForm : Form
             RowCount = 1,
             BackColor = Theme.Window
         };
-        split.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 60));
-        split.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 40));
+        split.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 66));
+        split.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 34));
 
         split.Controls.Add(BuildVmCard(), 0, 0);
         split.Controls.Add(BuildRightColumn(), 1, 0);
@@ -317,14 +330,14 @@ public sealed class MainForm : Form
         });
         head.Controls.Add(new Label
         {
-            Text = "галочка — автобэкап; для ручной копии выделите строку",
+            Text = "Галочка включает автобэкап. Для ручной копии выделите строку.",
             Font = Theme.Small,
             ForeColor = Theme.TextSecondary,
             AutoSize = true,
             Location = new Point(2, 21)
         });
 
-        _imgBadges = new ImageList { ColorDepth = ColorDepth.Depth32Bit, ImageSize = new Size(16, 16) };
+        _imgBadges = new ImageList { ColorDepth = ColorDepth.Depth32Bit, ImageSize = new Size(16, 28) };
         _imgBadges.Images.Add(ScheduleBadgeImage());      // 0 — зелёный бейдж расписания
 
         // Кнопка восстановления в строке машины: значок рисуется прямо в ячейке,
@@ -350,26 +363,29 @@ public sealed class MainForm : Form
             ShowItemToolTips = true
         };
         _lvVms.Columns.Add("Машина", 128);
-        _lvVms.Columns.Add("⚙", 30);
+        _lvVms.Columns.Add("Бэкап", 84);
         _lvVms.Columns.Add("↺", 28);
-        _lvVms.Columns.Add("Расписание", 86);
+        _lvVms.Columns.Add("Расписание", 126);
         _lvVms.Columns.Add("Состояние", 72);
-        _lvVms.Columns.Add("ЦП", 37);
+        _lvVms.Columns.Add("ЦП", 33);
         _lvVms.Columns.Add("Память", 54);
         _lvVms.Columns.Add("Дисков", 52);
         _lvVms.Columns.Add("Размер", 64);
-        _lvVms.Columns.Add("Копий", 54);
+        _lvVms.Columns.Add("Копий", 48);
         _lvVms.Columns.Add("Последняя копия", 115);
-        _lvVms.ItemChecked += (_, _) =>
+        _lvVms.ItemChecked += (_, e) =>
         {
             if (_suppressListEvents) return;
             try
             {
-                SaveSelection();
+                if (e.Item.Tag is not string vmName) return;
+                _settings.SetAutoBackup(vmName, e.Item.Checked);
+                SettingsStore.Save(_settings);
                 // Состав машин автобэкапа изменился — пересчитываем время запуска,
                 // чтобы отметка галочкой не вызывала копирование задним числом.
                 _scheduler.Recalculate();
                 QueueBadgeUpdate();
+                UpdateStatus();
             }
             catch (Exception ex)
             {
@@ -377,7 +393,7 @@ public sealed class MainForm : Form
             }
         };
 
-        // Значок-шестерёнка: клик по нему открывает индивидуальные настройки этой ВМ.
+        // Кнопка «Настроить» открывает правило этой ВМ.
         // Значок восстановления: клик открывает восстановление из копий этой ВМ.
         _lvVms.MouseDown += (_, e) =>
         {
@@ -533,19 +549,19 @@ public sealed class MainForm : Form
             Size = new Size(200, 42),
             Font = Theme.BodyBold
         };
-        _btnBackup.Click += (_, _) => StartBackup(scheduled: false);
+        _btnBackup.Click += (_, _) => StartBackup();
 
-        _btnSchedule = new RoundedButton
+        var btnRule = new RoundedButton
         {
-            Text = "По расписанию",
-            Glyph = "clock",
+            Text = "Настроить бэкап",
+            Glyph = "settings",
             Appearance = RoundedButton.ButtonKind.Scheduled,
             Pill = true,
             Bold = true,
-            Size = new Size(190, 42),
+            Size = new Size(222, 42),
             Font = Theme.BodyBold
         };
-        _btnSchedule.Click += (_, _) => ShowSchedule();
+        btnRule.Click += (_, _) => OpenSelectedRule();
 
         _btnStop = new RoundedButton
         {
@@ -569,20 +585,19 @@ public sealed class MainForm : Form
             Dock = DockStyle.Left,
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = false,
-            Width = 560,
+            Width = 592,
             Height = 46,
             BackColor = Theme.Window,
             Padding = new Padding(0, 2, 0, 0),
             Margin = new Padding(0)
         };
         actions.Controls.Add(_btnBackup);
-        actions.Controls.Add(_btnSchedule);
+        actions.Controls.Add(btnRule);
         actions.Controls.Add(_btnStop);
 
         _lblStatus = new Label
         {
-            Dock = DockStyle.Right,
-            Width = 560,
+            Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleRight,
             Font = Theme.Small,
             ForeColor = Theme.TextSecondary,
@@ -600,10 +615,13 @@ public sealed class MainForm : Form
     /// <summary>Наполняет окно демонстрационными данными (для предпросмотра оформления).</summary>
     internal void ApplyPreviewData(IReadOnlyList<VmInfo> vms, string logText)
     {
-        // демо-расписание, чтобы в предпросмотре были видны зелёные значки
-        _settings.Schedule = ScheduleKind.Daily;
-        _settings.Hour = 3;
-        _settings.Minute = 0;
+        foreach (var vm in vms)
+        {
+            var rule = _settings.CreateRule(vm.Name);
+            rule.SecondRunMinutes = 15 * 60;
+            _settings.SetPerVm(vm.Name, rule);
+            _settings.SetAutoBackup(vm.Name, true);
+        }
 
         _suppressListEvents = true;
         try
@@ -613,7 +631,8 @@ public sealed class MainForm : Form
             foreach (var vm in vms)
             {
                 var item = new ListViewItem(vm.Name) { Tag = vm.Name, Checked = true };
-                item.SubItems.Add("⚙");                    // шестерёнка — индивидуальные настройки ВМ
+                item.UseItemStyleForSubItems = false;
+                item.SubItems.Add("Настроить", Theme.Accent, Theme.Card, Theme.BodyBold);
                 item.SubItems.Add("");                     // кнопка восстановления (значок рисуется в ячейке)
                 item.SubItems.Add("");                     // зелёный бейдж расписания
                 item.SubItems.Add(vm.State);
@@ -646,11 +665,12 @@ public sealed class MainForm : Form
     /// <summary>Значок зелёной «пилюли» расписания для списка виртуальных машин.</summary>
     private static Bitmap ScheduleBadgeImage()
     {
-        var bmp = new Bitmap(16, 16);
+        var bmp = new Bitmap(16, 28);
         using (var g = Graphics.FromImage(bmp))
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Color.Transparent);
+            g.TranslateTransform(0, 6);
             using var fill = new SolidBrush(Color.FromArgb(22, 163, 74));
             using var ring = new Pen(Color.FromArgb(70, 200, 120), 1.2f);
             g.FillEllipse(fill, 2, 2, 12, 12);
@@ -801,9 +821,10 @@ public sealed class MainForm : Form
     }
 
     // ─────────────────────────────── Логика ───────────────────────────────
-    protected override void OnShown(EventArgs e)
+    protected override async void OnShown(EventArgs e)
     {
         base.OnShown(e);
+        if (_preview) return;
         TryRoundWindowCorners();
         try
         {
@@ -814,10 +835,12 @@ public sealed class MainForm : Form
         }
         catch { }
         BeginInvoke(new Action(AdjustVmColumns));
-        _ = RefreshVmsAsync();
         ApplyAutoStart();
         CleanupLogs();
-        if (_settings.RunOnStart) BeginInvoke(new Action(() => StartBackup(scheduled: true)));
+        await RefreshVmsAsync();
+        if (IsDisposed) return;
+        var startup = _settings.SelectedVms.Where(vm => _settings.PerVmSettings(vm)?.RunOnStart == true).ToList();
+        if (startup.Count > 0) StartBackupFor(startup);
     }
 
     /// <summary>Удаляет файлы журнала старше заданного срока хранения.</summary>
@@ -870,8 +893,9 @@ public sealed class MainForm : Form
             _lvVms.Items.Clear();
             foreach (var vm in vms.OrderBy(v => v.Name, StringComparer.CurrentCultureIgnoreCase))
             {
-                var item = new ListViewItem(vm.Name) { Tag = vm.Name, Checked = _settings.SelectedVms.Contains(vm.Name) };
-                item.SubItems.Add("⚙");                    // шестерёнка — индивидуальные настройки ВМ
+                var item = new ListViewItem(vm.Name) { Tag = vm.Name, Checked = _settings.SelectedVms.Contains(vm.Name, StringComparer.OrdinalIgnoreCase) };
+                item.UseItemStyleForSubItems = false;
+                item.SubItems.Add("Настроить", Theme.Accent, Theme.Card, Theme.BodyBold);
                 item.SubItems.Add("");                     // кнопка восстановления (значок рисуется в ячейке)
                 item.SubItems.Add("");                     // зелёный бейдж расписания
                 item.SubItems.Add(vm.State);
@@ -899,29 +923,14 @@ public sealed class MainForm : Form
         UpdateStatus();
     }
 
-    /// <summary>Последняя колонка списка растягивается на всю оставшуюся ширину.</summary>
+    /// <summary>Оставляем место для даты последней копии, свободную ширину отдаём имени ВМ.</summary>
     private void AdjustVmColumns()
     {
         if (_lvVms.Columns.Count < 2) return;
-        var columns = _lvVms.Columns.Cast<ColumnHeader>().ToList();
-        // запас на рамку и возможную вертикальную полосу прокрутки
-        var available = Math.Max(120, _lvVms.ClientSize.Width - 24);
-
-        // Последняя колонка забирает всю оставшуюся ширину.
-        var fixedWidth = columns.Take(columns.Count - 1).Sum(c => c.Width);
-        columns[^1].Width = Math.Max(70, available - fixedWidth);
-
-        // Если всё равно шире — подрезаем колонку с именем машины, затем последнюю.
-        var total = columns.Sum(c => c.Width);
-        if (total > available)
-        {
-            var excess = total - available;
-            columns[0].Width = Math.Max(110, columns[0].Width - excess);
-            total = columns.Sum(c => c.Width);
-            if (total > available)
-                columns[^1].Width = Math.Max(70, columns[^1].Width - (total - available));
-        }
+        var fixedWidth = _lvVms.Columns.Cast<ColumnHeader>().Skip(1).Sum(c => c.Width);
+        _lvVms.Columns[0].Width = Math.Max(116, _lvVms.ClientSize.Width - fixedWidth - 2);
     }
+
     private (int Copies, string Last) BackupStats(string vmName) => BackupStats(_settings, vmName);
 
     /// <summary>Сколько копий у машины и когда самая свежая (по папкам копий).</summary>
@@ -932,13 +941,9 @@ public sealed class MainForm : Form
             var root = settings.ForVm(vmName).BackupRoot;   // у ВМ может быть своя папка
             var folder = Path.Combine(root, BackupEngine.SafeName(vmName));
             if (!Directory.Exists(folder)) return (0, "—");
-            var dirs = Directory.GetDirectories(folder)
-                .Select(d => Path.GetFileName(d)!)
-                .Where(n => BackupEngine.IsCopyFolderName(n))
-                .OrderByDescending(n => n, StringComparer.Ordinal)
-                .ToList();
+            var dirs = BackupEngine.CompletedCopies(folder, vmName);
             if (dirs.Count == 0) return (0, "—");
-            var last = DateTime.ParseExact(dirs[0][..19], "yyyy-MM-dd_HH-mm-ss", null);
+            var last = DateTime.ParseExact(dirs[0].Name, "yyyy-MM-dd_HH-mm-ss", null);
             return (dirs.Count, last.ToString("dd.MM.yyyy HH:mm"));
         }
         catch
@@ -947,21 +952,7 @@ public sealed class MainForm : Form
         }
     }
 
-    private void SaveSelection()
-    {
-        _settings.SelectedVms = _lvVms.CheckedItems.Cast<ListViewItem>()
-            .Select(i => i.Tag as string ?? "")
-            .Where(s => s.Length > 0)
-            .ToList();
-        SettingsStore.Save(_settings);
-    }
-
-    /// <summary>
-    /// Запуск копирования.
-    /// <para><c>scheduled = true</c> — автобэкап: копируются машины, отмеченные галочками.</para>
-    /// <para><c>scheduled = false</c> — вручную: копируется выделенная в списке строка (одна или несколько).</para>
-    /// </summary>
-    private void StartBackup(bool scheduled)
+    private void StartBackup()
     {
         if (_busy)
         {
@@ -969,47 +960,21 @@ public sealed class MainForm : Form
             return;
         }
 
-        List<string> targets;
-
-        if (scheduled)
+        var targets = SelectedVmNames(_lvVms.SelectedItems.Cast<ListViewItem>());
+        if (targets.Count == 0)
         {
-            targets = CheckedVmNames(_lvVms.CheckedItems.Cast<ListViewItem>());
-
-            if (targets.Count == 0)
-            {
-                SetStatus("Нет машин, включённых в автобэкап — копирование пропущено.");
-                AppLog.Warn("Нет машин, включённых в автобэкап — копирование пропущено.");
-                return;
-            }
+            if (!Visible) RestoreFromTray();
+            MessageBox.Show(this, "Выберите одну или несколько виртуальных машин для копирования.",
+                "ГиперВ Резерв", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
         }
-        else
-        {
-            targets = SelectedVmNames(_lvVms.SelectedItems.Cast<ListViewItem>());
-
-            if (targets.Count == 0)
-            {
-                if (!Visible) RestoreFromTray();
-                MessageBox.Show(this,
-                    "Выберите в списке виртуальную машину, для которой нужно сделать копию.\n" +
-                    "Чтобы выбрать несколько машин, держите Ctrl или Shift.",
-                    "ГиперВ Резерв", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
-        }
-
         _ = RunBackupAsync(targets);
     }
 
     /// <summary>Запуск копирования по расписанию: планировщик решил, что эти машины «должны» копироваться.</summary>
     private void StartBackupFor(IReadOnlyList<string> vms)
     {
-        if (_busy)
-        {
-            SetStatus("Копирование уже выполняется — запуск по расписанию пропущен.");
-            AppLog.Warn("Копирование уже выполняется — запуск по расписанию пропущен.");
-            return;
-        }
-
+        if (_busy) return;
         var targets = vms.Where(s => s.Length > 0).ToList();
         if (targets.Count == 0) return;
 
@@ -1028,22 +993,7 @@ public sealed class MainForm : Form
             SettingsStore.Save(_settings);
             _scheduler.Recalculate();
 
-            // галочка автобэкапа могла измениться — приводим список в соответствие
-            _suppressListEvents = true;
-            try
-            {
-                foreach (ListViewItem item in _lvVms.Items)
-                {
-                    var name = item.Tag as string ?? "";
-                    if (name.Length == 0) continue;
-                    item.Checked = _settings.SelectedVms.Contains(name, StringComparer.OrdinalIgnoreCase);
-                }
-            }
-            finally
-            {
-                _suppressListEvents = false;
-            }
-
+            SyncVmSelection();
             UpdateScheduleBadges();
             UpdateStatus();
             SetStatus($"Настройки ВМ «{vmName}» сохранены.");
@@ -1054,6 +1004,21 @@ public sealed class MainForm : Form
             AppLog.Error("Ошибка сохранения настроек ВМ: " + ex.Message);
             MessageBox.Show(this, "Не удалось сохранить настройки: " + ex.Message,
                 "ГиперВ Резерв", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    private void SyncVmSelection()
+    {
+        _suppressListEvents = true;
+        try
+        {
+            foreach (ListViewItem item in _lvVms.Items)
+                if (item.Tag is string name)
+                    item.Checked = _settings.SelectedVms.Contains(name, StringComparer.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            _suppressListEvents = false;
         }
     }
 
@@ -1171,7 +1136,7 @@ public sealed class MainForm : Form
             BeginInvoke(new Action(() =>
             {
                 if (IsDisposed) return;
-                _txtLog.AppendText($"{entry.Time:HH:mm:ss} | {entry.Level} | {entry.Message}{Environment.NewLine}");
+                _txtLog.AppendText($"{entry.Time:dd.MM.yyyy HH:mm:ss} | {entry.Level} | {entry.Message}{Environment.NewLine}");
                 if (_txtLog.Lines.Length > 2000) _txtLog.Lines = _txtLog.Lines.Skip(1000).ToArray();
             }));
         }
@@ -1183,37 +1148,11 @@ public sealed class MainForm : Form
     private void UpdateStatus()
     {
         var next = _scheduler.NextRun;
-        var active = ScheduleText.IsActive(_settings);
-        var ownSchedules = _settings.PerVm.Values.Count(v => v.UseOwnSchedule);
-        var schedule = active ? ScheduleText.Describe(_settings) : "расписание выключено";
-        if (ownSchedules > 0) schedule += $" + свои графики: {ownSchedules}";
-        if (next != null) schedule += $" · след. запуск {next:dd.MM HH:mm}";
-
-        var targets = new List<string> { "локально" };
-        if (_settings.NetworkEnabled) targets.Add("сеть");
-        if (_settings.FtpEnabled) targets.Add("FTP");
-
-        var volume = "";
-        try
-        {
-            var root = Path.GetFullPath(_settings.BackupRoot);
-            var drive = Path.GetPathRoot(root);
-            if (!string.IsNullOrEmpty(drive))
-            {
-                var di = new DriveInfo(drive);
-                volume = $" · свободно {ThrottledCopier.FormatBytes(di.AvailableFreeSpace)}";
-            }
-        }
-        catch { }
-
-        var limit = _settings.SpeedLimitMBps > 0 ? $"{_settings.SpeedLimitMBps} МБ/с" : "без лимита";
-        var copies = $"{_settings.KeepCopies} копии";
-
-        var text = $"{schedule} · {string.Join("+", targets)} · {copies} · {limit}{volume}";
+        var enabled = _settings.SelectedVms.Count;
+        var text = $"Автобэкап ВМ: {enabled}";
+        if (next != null) text += $" · ближайший запуск {next:dd.MM.yyyy HH:mm}";
+        _traySchedule.Text = text;
         if (_mcp.IsRunning) text += $" · MCP: {_mcp.McpUrl}";
-        _traySchedule.Text = active || ownSchedules > 0
-            ? "Расписание: " + ScheduleText.Describe(_settings) + (ownSchedules > 0 ? $" (+{ownSchedules} свои)" : "")
-            : "Расписание выключено";
         _trayMcp.Text = _mcp.IsRunning ? "MCP-сервер: " + _mcp.BaseUrl : "MCP-сервер: выключен";
         if (!_busy) SetStatus(text);
     }
@@ -1239,20 +1178,18 @@ public sealed class MainForm : Form
         }
     }
 
-    /// <summary>Диалог настроек расписания (жёлтая кнопка «По расписанию»).</summary>
-    private void ShowSchedule()
+    /// <summary>Открывает правило выделенной ВМ по кнопке «Настроить бэкап».</summary>
+    private void OpenSelectedRule()
     {
-        using var form = new ScheduleForm(_settings);
-        if (form.ShowDialog(this) == DialogResult.OK)
+        var items = _lvVms.SelectedItems;
+        var vm = items.Count == 1 ? items[0] : _lvVms.Items.Count == 1 ? _lvVms.Items[0] : null;
+        if (vm?.Tag is string name)
         {
-            SettingsStore.Save(_settings);
-            _scheduler.Recalculate();
-            UpdateScheduleBadges();
-            UpdateStatus();
-            SetStatus(ScheduleText.IsActive(_settings)
-                ? "Расписание сохранено: " + ScheduleText.Describe(_settings) + "."
-                : "Расписание отключено.");
+            OpenVmSettings(name);
+            return;
         }
+        MessageBox.Show(this, "Выберите одну виртуальную машину или нажмите «Настроить» в её строке.",
+            "Настроить бэкап", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     private void ShowSettings()
@@ -1335,8 +1272,15 @@ public sealed class MainForm : Form
     {
         try
         {
-            Directory.CreateDirectory(_settings.BackupRoot);
-            Process.Start(new ProcessStartInfo { FileName = _settings.BackupRoot, UseShellExecute = true });
+            if (_lvVms.SelectedItems.Count != 1 || _lvVms.SelectedItems[0].Tag is not string name)
+            {
+                MessageBox.Show(this, "Выберите одну виртуальную машину, чтобы открыть её папку копий.",
+                    "Папка копий", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            var path = Path.Combine(_settings.ForVm(name).BackupRoot, BackupEngine.SafeName(name));
+            Directory.CreateDirectory(path);
+            Process.Start(new ProcessStartInfo { FileName = path, UseShellExecute = true });
         }
         catch (Exception ex)
         {

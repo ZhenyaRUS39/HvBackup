@@ -28,7 +28,7 @@ public static class McpSelfTest
         TestToolsList(check);
         TestSwaggerPage(check);
         TestParsers(check);
-        TestWeeklyDays(check);
+        TestVmRules(check);
         TestDispatcher(check);
         TestHost(check);
         TestHostSwitching(check);
@@ -174,6 +174,12 @@ public static class McpSelfTest
             "в документе: " + operations + ", в реестре: " + ToolRegistry.All.Count);
         check("идентификаторы операций совпадают с инструментами",
             ids.OrderBy(x => x).SequenceEqual(ToolRegistry.All.Select(t => t.Name).OrderBy(x => x)));
+        var schedule = paths?["/api/schedule"]?["put"]?["requestBody"]?["content"]?["application/json"]?["schema"];
+        check("для записи расписания обязательна ВМ, доступно второе время",
+            schedule?["required"]?.AsArray().Any(n => n?.ToString() == "vm") == true &&
+            schedule["properties"]?["secondTime"] != null);
+        check("GET /api/settings принимает имя ВМ",
+            paths?["/api/settings"]?["get"]?["parameters"]?.AsArray().Any(p => p?["name"]?.ToString() == "vm") == true);
 
         var described = true;
         if (paths != null)
@@ -237,29 +243,79 @@ public static class McpSelfTest
         check("неизвестный режим отвергается", !ToolRegistry.TryParseMode("быстро", out _));
     }
 
-    private static void TestWeeklyDays(CheckDelegate check)
+    private static void TestVmRules(CheckDelegate check)
     {
-        var settings = new AppSettings { WeeklyDays = [1, 3, 5] };
+        var settings = new AppSettings { FtpHost = "ftp.example", FtpPasswordProtected = "secret" };
         var saves = 0;
         var ctx = new ToolContext
         {
             Settings = settings, ReloadSettings = () => settings, SaveSettings = _ => saves++,
             Jobs = new JobRunner(), Log = _ => { }
         };
-        var setSchedule = ToolRegistry.All.Single(tool => tool.Name == "set_schedule");
-        ToolResult Set(string json) => setSchedule.Handler(ctx, JsonNode.Parse(json)!.AsObject(),
+        ToolResult Call(string name, string json = "{}") => ToolRegistry.Find(name)!.Handler(ctx, JsonNode.Parse(json)!.AsObject(),
             CancellationToken.None).GetAwaiter().GetResult();
+        ToolResult Set(string json) => Call("set_schedule", json);
+        ToolResult Update(string json) => Call("update_settings", json);
 
-        var result = Set("""{"vm":"A","kind":"weekly","weeklyDays":[0,6],"hour":5}""");
+        check("общая запись расписания и правил запрещена",
+            !Set("""{"kind":"daily"}""").Ok && !Set("""{"vm":" ","kind":"weekly"}""").Ok &&
+            !Update("""{"keepCopies":5}""").Ok && !Update("""{"selectedVms":"A,B"}""").Ok && saves == 0);
+        var missing = Call("get_settings", """{"vm":"A"}""").Data;
+        check("чтение новой ВМ не создаёт правило и не показывает общий график",
+            missing?["enabled"]?.GetValue<bool>() == false && missing.ContainsKey("schedule") &&
+            missing["schedule"] == null && settings.PerVm.Count == 0 && saves == 0);
+        var result = Set("""{"vm":"A","kind":"weekly","weeklyDays":[0,6],"hour":5,"secondTime":"00:00","enabled":true}""");
         check("API возвращает оба дня ВМ", result.Ok && result.Data?["schedule"]?["weeklyDays"]?.ToJsonString() == "[6,0]");
         Set("""{"vm":"A","kind":"weekly","minute":30}""");
         var own = settings.ForVm("A");
         check("смена времени сохраняет дни ВМ", own.WeeklyDays.SequenceEqual([6, 0]) && own.Hour == 5 && own.Minute == 30);
-        check("изменение ВМ сохраняет общие дни", settings.WeeklyDays.SequenceEqual([1, 3, 5]));
-        check("API отклоняет пустой список и некорректный день до сохранения",
-            !Set("""{"kind":"weekly","weeklyDays":[]}""").Ok && !Set("""{"kind":"weekly","weeklyDays":[7]}""").Ok && saves == 2);
+        var read = Call("get_schedule", """{"vm":"a"}""").Data;
+        check("чтение расписания сохраняет полночь и флаг автобэкапа",
+            read?["enabled"]?.GetValue<bool>() == true && read["schedule"]?["secondTime"]?.ToString() == "00:00" &&
+            read["schedule"]?["description"]?.ToString().Contains("00:00") == true);
+        var saved = saves;
+        check("недопустимые дни и время не меняют правило",
+            !Set("""{"vm":"A","kind":"weekly","weeklyDays":[]}""").Ok &&
+            !Set("""{"vm":"A","kind":"weekly","weeklyDays":[7]}""").Ok &&
+            !Set("""{"vm":"A","kind":"weekly","weeklyDay":-1}""").Ok &&
+            !Set("""{"vm":"A","kind":"daily","hour":24}""").Ok &&
+            !Set("""{"vm":"A","kind":"daily","minute":"x"}""").Ok &&
+            !Set("""{"vm":"A","kind":"daily","secondTime":"24:00"}""").Ok &&
+            !Set("""{"vm":"A","kind":"daily","secondTime":"05:30"}""").Ok &&
+            !Set("""{"vm":"A","kind":"every_minutes","secondTime":"12:00"}""").Ok &&
+            saves == saved && settings.ForVm("A").Schedule == ScheduleKind.Weekly);
         check("старый параметр weeklyDay задаёт один день",
-            Set("""{"kind":"weekly","weeklyDay":4}""").Ok && settings.WeeklyDays.SequenceEqual([4]));
+            Set("""{"vm":"B","kind":"weekly","weeklyDay":4}""").Ok && settings.ForVm("B").WeeklyDays.SequenceEqual([4]));
+        var list = Call("get_schedule").Data;
+        check("без имени ВМ возвращаются только отдельные расписания",
+            list?["rules"]?.AsArray().Count == 2 && !list.ContainsKey("global"));
+        check("отключение второго времени не меняет соседнюю ВМ",
+            Set("""{"vm":"A","kind":"daily","secondTime":""}""").Ok &&
+            Call("get_schedule", """{"vm":"A"}""").Data?["schedule"]?["secondTime"]?.ToString() == "" &&
+            settings.ForVm("B").Schedule == ScheduleKind.Weekly);
+        var update = Update("""{"vm":"A","enabled":false,"keepCopies":7,"runOnStart":true,"ftpEnabled":true,"exportTempRoot":"D:\\Temp"}""");
+        var rule = Call("get_settings", """{"vm":"A"}""").Data;
+        check("параметры и включение применяются только к выбранной ВМ",
+            update.Ok && rule?["enabled"]?.GetValue<bool>() == false && rule["keepCopies"]?.GetValue<int>() == 7 &&
+            rule["runOnStart"]?.GetValue<bool>() == true && rule["ftpEnabled"]?.GetValue<bool>() == true &&
+            settings.ForVm("A").ExportTempRoot == @"D:\Temp" && settings.ForVm("B").KeepCopies != 7 &&
+            settings.SelectedVms.Count == 0);
+        saved = saves;
+        check("ошибка в части полей отменяет всю запись",
+            !Update("""{"vm":"A","keepCopies":2,"enabled":"нет"}""").Ok &&
+            !Update("""{"vm":"A","keepCopies":2,"mode":"other"}""").Ok &&
+            !Update("""{"logRetentionDays":5,"mode":"vm_export"}""").Ok &&
+            !Update("""{"vm":"A","keepCopies":0}""").Ok && saves == saved &&
+            settings.ForVm("A").KeepCopies == 7 && settings.LogRetentionDays != 5);
+        var app = Update("""{"logRetentionDays":14}""").Data?["settings"]?.AsObject();
+        check("настройки приложения содержат список правил без паролей и общего расписания",
+            app?["logRetentionDays"]?.GetValue<int>() == 14 && app["rules"]?.AsArray().Count == 2 &&
+            !app.ContainsKey("schedule") && !app.ContainsKey("keepCopies") && !app.ToJsonString().Contains("secret"));
+        settings.SetAutoBackup("A", true);
+        settings.FtpHost = "";
+        check("после удаления FTP-сервера автобэкап по-прежнему можно выключить",
+            Update("""{"vm":"A","enabled":false}""").Ok && settings.SelectedVms.Count == 0 &&
+            !Update("""{"vm":"B","ftpEnabled":true}""").Ok);
     }
 
     /// <summary>Проверка общей обработки JSON-RPC — она работает и для stdio, и для HTTP.</summary>
@@ -363,7 +419,7 @@ public static class McpSelfTest
         try
         {
             var status = client.GetStringAsync(server.BaseUrl + "/api/status").GetAwaiter().GetResult();
-            check("REST: /api/status отвечает", status.Contains("backupRoot"), Truncate(status));
+            check("REST: /api/status отвечает", JsonNode.Parse(status)?["backupRoots"] is JsonArray, Truncate(status));
         }
         catch (Exception ex)
         {

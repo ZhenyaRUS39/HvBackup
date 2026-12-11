@@ -94,30 +94,7 @@ internal static class Program
         ApplicationConfiguration.Initialize();
         Ui.Theme.Init(args.Any(a => a.Equals("--dark", StringComparison.OrdinalIgnoreCase)));
 
-        var settings = SettingsStore.Load();
-        if (args.Any(a => a.Equals("--schedule", StringComparison.OrdinalIgnoreCase)))
-        {
-            settings.Schedule = ScheduleKind.Weekly;
-            settings.WeeklyDays = [1, 3, 5];
-            settings.Hour = 3;
-            settings.Minute = 0;
-            using var scheduleForm = new ScheduleForm(settings);
-            scheduleForm.StartPosition = FormStartPosition.Manual;
-            scheduleForm.Location = new Point(-4000, -4000);
-            scheduleForm.Show();
-            Application.DoEvents();
-            System.Threading.Thread.Sleep(300);
-            Application.DoEvents();
-            using (var bmp = new Bitmap(scheduleForm.Width, scheduleForm.Height))
-            {
-                scheduleForm.DrawToBitmap(bmp, new Rectangle(0, 0, scheduleForm.Width, scheduleForm.Height));
-                bmp.Save(path, System.Drawing.Imaging.ImageFormat.Png);
-            }
-            scheduleForm.Hide();
-            AppLog.Out("Предпросмотр сохранён: " + path);
-            return 0;
-        }
-
+        var settings = new AppSettings();
         if (args.Any(a => a.Equals("--settings", StringComparison.OrdinalIgnoreCase)))
         {
             using var settingsForm = new SettingsForm(settings);
@@ -160,7 +137,8 @@ internal static class Program
             return 0;
         }
 
-        if (args.Any(a => a.Equals("--vm", StringComparison.OrdinalIgnoreCase)))
+        if (args.Any(a => a.Equals("--vm", StringComparison.OrdinalIgnoreCase) ||
+                          a.Equals("--schedule", StringComparison.OrdinalIgnoreCase)))
         {
             settings.SetPerVm("Win10-Test", new VmSettings
             {
@@ -171,7 +149,8 @@ internal static class Program
                 Schedule = ScheduleKind.Weekly,
                 Hour = 4,
                 Minute = 30,
-                WeeklyDay = 3
+                WeeklyDays = [1, 3, 5],
+                SecondRunMinutes = 16 * 60 + 30
             });
             if (!settings.SelectedVms.Contains("Win10-Test")) settings.SelectedVms.Add("Win10-Test");
 
@@ -192,7 +171,7 @@ internal static class Program
             return 0;
         }
 
-        using var form = new MainForm(settings);
+        using var form = new MainForm(settings, preview: true);
         form.StartPosition = FormStartPosition.Manual;
         form.Location = new Point(-4000, -4000); // не мигать на экране
         form.Show();
@@ -210,13 +189,13 @@ internal static class Program
 
         var log = string.Join(Environment.NewLine, new[]
         {
-            "22:14:01 | ИНФО | Программа запущена.",
-            "22:14:03 | ИНФО | ВМ «Win10-Test»: состояние Running, дисков 1, память 8 ГБ.",
-            "22:14:03 | ИНФО | Контрольная точка «HvBackup 2026-11-25_22-14-03» создана, тип: Production. ВМ продолжает работать.",
-            "22:14:05 | ИНФО | Копирование D:\\VM\\Win10.vhdx → ...\\Disks\\Win10.vhdx (41,2 ГБ).",
-            "22:14:41 | ИНФО | Связи цепочки дисков в копии настроены.",
-            "22:14:42 | ИНФО | Контрольная точка удалена, разностный диск слит с основным.",
-            "22:14:44 | ИНФО | Копия «Win10-Test» готова: D:\\Backups\\Hyper-V\\Win10-Test\\2026-11-25_22-14-03."
+            "25.11.2026 22:14:01 | ИНФО | Программа запущена.",
+            "25.11.2026 22:14:03 | ИНФО | ВМ «Win10-Test»: состояние Running, дисков 1, память 8 ГБ.",
+            "25.11.2026 22:14:03 | ИНФО | Контрольная точка «HvBackup 2026-11-25_22-14-03» создана, тип: Production. ВМ продолжает работать.",
+            "25.11.2026 22:14:05 | ИНФО | Копирование D:\\VM\\Win10.vhdx → ...\\Disks\\Win10.vhdx (41,2 ГБ).",
+            "25.11.2026 22:14:41 | ИНФО | Связи цепочки дисков в копии настроены.",
+            "25.11.2026 22:14:42 | ИНФО | Контрольная точка удалена, разностный диск слит с основным.",
+            "25.11.2026 22:14:44 | ИНФО | Копия «Win10-Test» готова: D:\\Backups\\Hyper-V\\Win10-Test\\2026-11-25_22-14-03."
         });
 
         form.ApplyPreviewData(demo, log);

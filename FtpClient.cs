@@ -343,24 +343,25 @@ public sealed class FtpClient : IDisposable
             var reply = await SendCommandAsync("MKD " + current, null);
             if (reply.Code >= 400 &&
                 !reply.Text.Contains("already exists", StringComparison.OrdinalIgnoreCase) &&
-                !reply.Text.Contains("550", StringComparison.Ordinal))
+                reply.Code != 550)
                 throw new FtpException(reply.Code, "Не удалось создать каталог " + current + ": " + reply.Text);
         }
     }
 
-    public async Task<List<FtpEntry>> ListAsync(string remotePath)
+    public async Task<List<FtpEntry>> ListAsync(string remotePath) =>
+        ParseListing(await ReadTextAsync(remotePath, directory: true));
+
+    internal Task<string> ReadMetadataAsync(string remotePath) => ReadTextAsync(remotePath, directory: false);
+
+    private async Task<string> ReadTextAsync(string remotePath, bool directory)
     {
         var data = await OpenDataConnectionAsync();
-        string listing;
         try
         {
-            var reply = await SendCommandAsync("MLSD " + remotePath, null);
-            if (reply.Code >= 400)
-            {
-                var listReply = await SendCommandAsync("LIST " + remotePath, null);
-                if (listReply.Code >= 400) throw new FtpException(listReply.Code, "Не удалось получить список: " + listReply.Text);
-                reply = listReply;
-            }
+            var reply = await SendCommandAsync((directory ? "MLSD " : "RETR ") + remotePath, null);
+            if (directory && reply.Code >= 400)
+                reply = await SendCommandAsync("LIST " + remotePath, null);
+            if (reply.Code >= 400) throw new FtpException(reply.Code, "Не удалось прочитать " + remotePath + ": " + reply.Text);
 
             Stream stream = data.GetStream();
             if (_protPrivate)
@@ -377,18 +378,23 @@ public sealed class FtpClient : IDisposable
             }
 
             using var ms = new MemoryStream();
-            await stream.CopyToAsync(ms);
-            listing = Encoding.UTF8.GetString(ms.ToArray());
+            var buffer = new byte[16384];
+            int read;
+            while ((read = await stream.ReadAsync(buffer)) > 0)
+            {
+                if (!directory && ms.Length + read > 1024 * 1024)
+                    throw new InvalidDataException("Слишком большой vm-info.json.");
+                ms.Write(buffer, 0, read);
+            }
             data.Close();
             var done = await ReadReplyAsync();
-            if (done.Code >= 400) throw new FtpException(done.Code, "Ошибка чтения каталога: " + done.Text);
+            if (done.Code >= 400) throw new FtpException(done.Code, "Ошибка чтения: " + done.Text);
+            return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
         }
         finally
         {
             data.Dispose();
         }
-
-        return ParseListing(listing);
     }
 
     /// <summary>Разбор листинга: поддерживаются форматы MLSD (type=...;size=...) и LIST (unix).</summary>
@@ -397,12 +403,15 @@ public sealed class FtpClient : IDisposable
         var entries = new List<FtpEntry>();
         foreach (var raw in text.Split('\n'))
         {
-            var line = raw.Trim('\r', ' ', '\t');
+            var line = raw.TrimEnd('\r');
             if (line.Length == 0) continue;
-            if (line.Contains(";") && line.Contains("type="))
+            var separator = line.IndexOf(' ');
+            if (separator > 0 && line[separator - 1] == ';' &&
+                line[..separator].Contains("type=", StringComparison.OrdinalIgnoreCase))
             {
-                var entry = new FtpEntry();
-                var facts = line.Split(';');
+                var entry = new FtpEntry { Name = line[(separator + 1)..] };
+                var facts = line[..separator].Split(';');
+                var type = "";
                 foreach (var fact in facts)
                 {
                     var kv = fact.Split('=', 2);
@@ -410,19 +419,18 @@ public sealed class FtpClient : IDisposable
                     var key = kv[0].Trim();
                     var value = kv[1].Trim();
                     if (key.Equals("type", StringComparison.OrdinalIgnoreCase))
-                        entry.IsDirectory = value.Equals("dir", StringComparison.OrdinalIgnoreCase) ||
-                                           value.Equals("cdir", StringComparison.OrdinalIgnoreCase);
+                        type = value;
                     else if (key.Equals("size", StringComparison.OrdinalIgnoreCase) && long.TryParse(value, out var size))
                         entry.Size = size;
                 }
-                var nameFact = facts.LastOrDefault()?.Trim() ?? "";
-                if (!nameFact.Contains('=')) entry.Name = nameFact;
+                entry.IsDirectory = type.Equals("dir", StringComparison.OrdinalIgnoreCase);
+                if (!entry.IsDirectory && !type.Equals("file", StringComparison.OrdinalIgnoreCase)) continue;
                 if (!string.IsNullOrEmpty(entry.Name)) entries.Add(entry);
             }
             else
             {
-                var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Length < 8) continue;
+                var parts = line.Split(' ', 9, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length != 9 || parts[0][0] is not ('d' or '-')) continue;
                 var entry = new FtpEntry
                 {
                     Name = parts[^1],
@@ -442,6 +450,12 @@ public sealed class FtpClient : IDisposable
             throw new FtpException(reply.Code, "Не удалось удалить файл " + remotePath + ": " + reply.Text);
     }
 
+    public async Task RenameAsync(string from, string to)
+    {
+        await SendCommandAsync("RNFR " + from, new[] { 350 });
+        await SendCommandAsync("RNTO " + to, new[] { 250 });
+    }
+
     /// <summary>Удаляет каталог вместе со всем содержимым.</summary>
     public async Task DeleteDirectoryAsync(string remotePath)
     {
@@ -449,6 +463,8 @@ public sealed class FtpClient : IDisposable
         foreach (var e in entries)
         {
             if (e.Name == "." || e.Name == "..") continue;
+            if (e.Name.IndexOfAny(['/', '\\', '\r', '\n']) >= 0)
+                throw new FtpException(0, "Недопустимое имя в списке файлов FTP.");
             var child = remotePath.TrimEnd('/') + "/" + e.Name;
             if (e.IsDirectory) await DeleteDirectoryAsync(child);
             else await DeleteFileAsync(child);

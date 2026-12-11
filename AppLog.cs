@@ -101,7 +101,7 @@ public static class AppLog
             {
                 if (_consoleMode)
                 {
-                    Console.WriteLine($"{entry.Time:HH:mm:ss} | {level} | {message}");
+                    Console.WriteLine($"{entry.Time:dd.MM.yyyy HH:mm:ss} | {level} | {message}");
                 }
                 else if (!string.IsNullOrEmpty(_file))
                 {

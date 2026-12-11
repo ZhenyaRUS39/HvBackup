@@ -25,13 +25,35 @@ public enum ScheduleKind
     Weekly = 3
 }
 
-/// <summary>Параметры общего или индивидуального графика копирования.</summary>
+/// <summary>Время запусков. В корне старых настроек эти поля нужны для переноса правил.</summary>
 public abstract class ScheduleSettings
 {
     public ScheduleKind Schedule { get; set; } = ScheduleKind.Daily;
     public int EveryMinutes { get; set; } = 60;
     public int Hour { get; set; } = 3;
     public int Minute { get; set; }
+    /// <summary>Второе время в минутах от полуночи. null означает один запуск.</summary>
+    public int? SecondRunMinutes { get; set; }
+
+    public int[] RunTimes()
+    {
+        var first = Hour * 60 + Minute;
+        if (SecondRunMinutes is not (>= 0 and < 1440) || SecondRunMinutes.Value == first)
+            return [first];
+        var second = SecondRunMinutes.Value;
+        return first < second ? [first, second] : [second, first];
+    }
+
+    internal void CopyScheduleFrom(ScheduleSettings source)
+    {
+        Schedule = source.Schedule;
+        EveryMinutes = source.EveryMinutes;
+        Hour = source.Hour;
+        Minute = source.Minute;
+        SecondRunMinutes = source.SecondRunMinutes;
+        _legacyDay = source._legacyDay;
+        _weeklyDays = source._weeklyDays;
+    }
 
     private int _legacyDay;
     private IReadOnlyList<int>? _weeklyDays;
@@ -162,11 +184,7 @@ public sealed class AppSettings : ScheduleSettings
         SpeedLimitMBps = other.SpeedLimitMBps;
         Mode = other.Mode;
         ExportTempRoot = other.ExportTempRoot;
-        Schedule = other.Schedule;
-        EveryMinutes = other.EveryMinutes;
-        Hour = other.Hour;
-        Minute = other.Minute;
-        WeeklyDays = other.WeeklyDays;
+        CopyScheduleFrom(other);
         RunOnStart = other.RunOnStart;
         UseProductionCheckpoint = other.UseProductionCheckpoint;
         MinimizeToTray = other.MinimizeToTray;
@@ -208,7 +226,7 @@ public sealed class AppSettings : ScheduleSettings
     /// <summary>Пароль FTP (расшифрованный, для работы).</summary>
     public string FtpPassword => Dpapi.Unprotect(FtpPasswordProtected);
 
-    /// <summary>Индивидуальные настройки ВМ (null — общие настройки).</summary>
+    /// <summary>Сохранённое правило ВМ, если оно уже создано.</summary>
     public VmSettings? PerVmSettings(string vmName)
     {
         if (string.IsNullOrWhiteSpace(vmName)) return null;
@@ -216,16 +234,54 @@ public sealed class AppSettings : ScheduleSettings
         return PerVm.TryGetValue(vmName, out var v) ? v : null;
     }
 
-    /// <summary>
-    /// Эффективные настройки для конкретной ВМ: общие настройки, перекрытые индивидуальными.
-    /// Если индивидуальных настроек нет — возвращаются общие без изменений.
-    /// </summary>
+    /// <summary>Независимая копия правила для редактирования или первого включения ВМ.</summary>
+    public VmSettings CreateRule(string vmName)
+    {
+        var existing = PerVmSettings(vmName);
+        var rule = existing?.Clone() ?? new VmSettings();
+        if (existing is { UseOwnSchedule: false }) rule.CopyScheduleFrom(this);
+        rule.UseOwnSchedule = true;
+        rule.KeepCopies ??= KeepCopies;
+        rule.SpeedLimitMBps ??= SpeedLimitMBps;
+        rule.Mode ??= Mode;
+        rule.UseProductionCheckpoint ??= UseProductionCheckpoint;
+        rule.KeepLocalCopy ??= KeepLocalCopy;
+        rule.ExportTempRoot ??= ExportTempRoot;
+        if (string.IsNullOrWhiteSpace(rule.BackupRoot)) rule.BackupRoot = BackupRoot;
+        if (string.IsNullOrWhiteSpace(rule.NetworkPath)) rule.NetworkPath = NetworkPath;
+        if (string.IsNullOrWhiteSpace(rule.FtpRemoteDir)) rule.FtpRemoteDir = FtpRemoteDir;
+        rule.NetworkEnabled ??= existing != null && NetworkEnabled;
+        rule.FtpEnabled ??= existing != null && FtpEnabled;
+        rule.RunOnStart ??= existing != null && RunOnStart;
+        return rule;
+    }
+
+    public void SetAutoBackup(string vmName, bool enabled)
+    {
+        if (string.IsNullOrWhiteSpace(vmName)) return;
+        if (enabled)
+        {
+            if (PerVmSettings(vmName) == null) SetPerVm(vmName, CreateRule(vmName));
+            if (!SelectedVms.Contains(vmName, StringComparer.OrdinalIgnoreCase)) SelectedVms.Add(vmName);
+        }
+        else
+        {
+            SelectedVms.RemoveAll(name => string.Equals(name, vmName, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    /// <summary>Параметры приложения и подключения с правилом конкретной машины.</summary>
     public AppSettings ForVm(string vmName)
     {
         var v = PerVmSettings(vmName);
-        if (v == null) return this;
-
         var s = Clone();
+        s.Schedule = ScheduleKind.Disabled;
+        s.RunOnStart = v?.RunOnStart == true;
+        s.NetworkEnabled = v?.NetworkEnabled == true;
+        s.FtpEnabled = v?.FtpEnabled == true;
+        s.LastRunUtc = v?.LastRunUtc;
+        if (v == null) return s;
+        s.ExportTempRoot = v.ExportTempRoot ?? ExportTempRoot;
         if (v.SpeedLimitMBps.HasValue) s.SpeedLimitMBps = v.SpeedLimitMBps.Value;
         if (v.KeepCopies.HasValue) s.KeepCopies = v.KeepCopies.Value;
         if (v.Mode.HasValue) s.Mode = v.Mode.Value;
@@ -235,14 +291,7 @@ public sealed class AppSettings : ScheduleSettings
         if (!string.IsNullOrWhiteSpace(v.NetworkPath)) s.NetworkPath = v.NetworkPath.Trim();
         if (!string.IsNullOrWhiteSpace(v.FtpRemoteDir)) s.FtpRemoteDir = v.FtpRemoteDir.Trim();
 
-        if (v.UseOwnSchedule)
-        {
-            s.Schedule = v.Schedule;
-            s.EveryMinutes = v.EveryMinutes;
-            s.Hour = v.Hour;
-            s.Minute = v.Minute;
-            s.WeeklyDays = v.WeeklyDays;
-        }
+        s.CopyScheduleFrom(v);
         return s;
     }
 
@@ -257,35 +306,39 @@ public sealed class AppSettings : ScheduleSettings
 
 /// <summary>
 /// Индивидуальные настройки одной виртуальной машины.
-/// Перекрывают общие настройки; пустые значения означают «как в общих».
+/// Неуказанные в старых файлах параметры заполняются при загрузке.
 /// </summary>
 public sealed class VmSettings : ScheduleSettings
 {
-    /// <summary>Использовать свой график копирования вместо общего.</summary>
+    /// <summary>В версиях до 1.21 это поле отличало индивидуальный график от унаследованного.</summary>
     public bool UseOwnSchedule { get; set; }
+    public bool? RunOnStart { get; set; }
+    public bool? NetworkEnabled { get; set; }
+    public bool? FtpEnabled { get; set; }
+    public string? ExportTempRoot { get; set; }
 
-    /// <summary>Ограничение скорости, МБ/с. null — общий лимит.</summary>
+    /// <summary>Ограничение скорости, МБ/с.</summary>
     public int? SpeedLimitMBps { get; set; }
 
-    /// <summary>Сколько копий хранить. null — общий счётчик.</summary>
+    /// <summary>Сколько копий хранить.</summary>
     public int? KeepCopies { get; set; }
 
-    /// <summary>Режим копирования. null — общий.</summary>
+    /// <summary>Режим копирования.</summary>
     public CopyMode? Mode { get; set; }
 
-    /// <summary>Своя папка для копий этой ВМ. Пусто — общая папка.</summary>
+    /// <summary>Своя папка для копий этой ВМ.</summary>
     public string BackupRoot { get; set; } = "";
 
-    /// <summary>Production-контрольная точка. null — как в общих настройках.</summary>
+    /// <summary>Production-контрольная точка.</summary>
     public bool? UseProductionCheckpoint { get; set; }
 
-    /// <summary>Хранить локальную копию после отправки в сеть/FTP. null — как в общих.</summary>
+    /// <summary>Хранить локальную копию после отправки в сеть/FTP.</summary>
     public bool? KeepLocalCopy { get; set; }
 
-    /// <summary>Своя сетевая папка для этой ВМ. Пусто — общая.</summary>
+    /// <summary>Своя сетевая папка для этой ВМ.</summary>
     public string NetworkPath { get; set; } = "";
 
-    /// <summary>Свой каталог FTP для этой ВМ. Пусто — общий.</summary>
+    /// <summary>Свой каталог FTP для этой ВМ.</summary>
     public string FtpRemoteDir { get; set; } = "";
 
     /// <summary>Время последнего запуска по расписанию (якорь для «каждые N минут»).</summary>
