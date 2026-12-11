@@ -6,7 +6,7 @@ namespace HvBackup;
 
 /// <summary>
 /// Минимальный FTP-сервер для самопроверки клиента: работает в папке на диске,
-/// поддерживает USER/PASS/TYPE/PASV/EPSV/STOR/LIST/MLSD/MKD/DELE/RMD/SIZE/CWD/PWD.
+/// поддерживает USER/PASS/TYPE/PASV/EPSV/STOR/RETR/LIST/MLSD/MKD/DELE/RMD/SIZE/CWD/PWD.
 /// </summary>
 internal sealed class MiniFtpServer : IAsyncDisposable
 {
@@ -16,6 +16,7 @@ internal sealed class MiniFtpServer : IAsyncDisposable
 
     public int Port { get; }
     public string Root { get; }
+    public string? RejectUploadName { get; set; }
 
     public MiniFtpServer(string root)
     {
@@ -49,6 +50,7 @@ internal sealed class MiniFtpServer : IAsyncDisposable
                 using var reader = new StreamReader(stream, Encoding.UTF8, false, 1024, leaveOpen: true);
                 await using var writer = new StreamWriter(stream, new UTF8Encoding(false), 1024, leaveOpen: true) { AutoFlush = true };
                 string currentDir = "/";
+                string? renameFrom = null;
                 await writer.WriteLineAsync("220 Mini FTP ready");
 
                 while (!ct.IsCancellationRequested)
@@ -100,6 +102,11 @@ internal sealed class MiniFtpServer : IAsyncDisposable
                         case "MKD":
                         {
                             var local = LocalPath(arg);
+                            if (Directory.Exists(local))
+                            {
+                                await writer.WriteLineAsync("550 Directory exists");
+                                break;
+                            }
                             Directory.CreateDirectory(local);
                             await writer.WriteLineAsync("257 \"" + Normalize(arg) + "\" created");
                             break;
@@ -113,12 +120,34 @@ internal sealed class MiniFtpServer : IAsyncDisposable
                         case "STOR":
                         {
                             var local = LocalPath(arg);
+                            if (Path.GetFileName(local) == RejectUploadName)
+                            {
+                                await writer.WriteLineAsync("550 Upload denied");
+                                break;
+                            }
                             Directory.CreateDirectory(Path.GetDirectoryName(local)!);
                             await writer.WriteLineAsync("150 Opening data connection");
                             using (var data = await AcceptDataAsync(dataListener, ct))
                             {
                                 await using var fs = new FileStream(local, FileMode.Create, FileAccess.Write, FileShare.None);
                                 await data.CopyToAsync(fs, ct);
+                            }
+                            await writer.WriteLineAsync("226 Transfer complete");
+                            break;
+                        }
+                        case "RETR":
+                        {
+                            var local = LocalPath(arg);
+                            if (!File.Exists(local))
+                            {
+                                await writer.WriteLineAsync("550 File unavailable");
+                                break;
+                            }
+                            await writer.WriteLineAsync("150 Opening data connection");
+                            using (var data = await AcceptDataAsync(dataListener, ct))
+                            {
+                                await using var fs = File.OpenRead(local);
+                                await fs.CopyToAsync(data, ct);
                             }
                             await writer.WriteLineAsync("226 Transfer complete");
                             break;
@@ -138,6 +167,20 @@ internal sealed class MiniFtpServer : IAsyncDisposable
                             await writer.WriteLineAsync("226 Directory send OK");
                             break;
                         }
+                        case "RNFR":
+                            renameFrom = LocalPath(arg);
+                            await writer.WriteLineAsync("350 Ready for destination");
+                            break;
+                        case "RNTO":
+                            if (renameFrom == null || Directory.Exists(LocalPath(arg)))
+                            {
+                                await writer.WriteLineAsync("550 Rename denied");
+                                break;
+                            }
+                            Directory.Move(renameFrom, LocalPath(arg));
+                            renameFrom = null;
+                            await writer.WriteLineAsync("250 Renamed");
+                            break;
                         case "DELE":
                         {
                             var local = LocalPath(arg);
@@ -148,7 +191,8 @@ internal sealed class MiniFtpServer : IAsyncDisposable
                         case "RMD":
                         {
                             var local = LocalPath(arg);
-                            if (Directory.Exists(local)) { Directory.Delete(local, true); await writer.WriteLineAsync("250 Directory deleted"); }
+                            if (Directory.Exists(local) && !Directory.EnumerateFileSystemEntries(local).Any())
+                            { Directory.Delete(local); await writer.WriteLineAsync("250 Directory deleted"); }
                             else await writer.WriteLineAsync("550 Directory not found");
                             break;
                         }

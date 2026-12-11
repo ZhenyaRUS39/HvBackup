@@ -23,10 +23,10 @@ public static class ScheduleText
     public static string Describe(ScheduleSettings s) => s.Schedule switch
     {
         ScheduleKind.EveryMinutes => $"каждые {s.EveryMinutes} мин",
-        ScheduleKind.Daily => $"ежедневно в {s.Hour:00}:{s.Minute:00}",
+        ScheduleKind.Daily => $"ежедневно в {Times(s)}",
         ScheduleKind.Weekly when s.WeeklyDays.Count == 0 => "Выберите хотя бы один день недели.",
-        ScheduleKind.Weekly when s.WeeklyDays.Count == 1 => $"еженедельно в {DayIn(s.WeeklyDay)} в {s.Hour:00}:{s.Minute:00}",
-        ScheduleKind.Weekly => $"{string.Join(", ", s.WeeklyDays.Select(DayShort))} в {s.Hour:00}:{s.Minute:00}",
+        ScheduleKind.Weekly when s.WeeklyDays.Count == 1 => $"еженедельно в {DayIn(s.WeeklyDay)} в {Times(s)}",
+        ScheduleKind.Weekly => $"{string.Join(", ", s.WeeklyDays.Select(DayShort))} в {Times(s)}",
         _ => "выключено"
     };
 
@@ -34,11 +34,14 @@ public static class ScheduleText
     public static string Badge(AppSettings settings) => settings.Schedule switch
     {
         ScheduleKind.EveryMinutes => $"{settings.EveryMinutes} мин",
-        ScheduleKind.Daily => $"ежедн. {settings.Hour:00}:{settings.Minute:00}",
-        ScheduleKind.Weekly when settings.WeeklyDays.Count == 1 => $"{DayShort(settings.WeeklyDay)} {settings.Hour:00}:{settings.Minute:00}",
-        ScheduleKind.Weekly => $"{settings.WeeklyDays.Count} дн. {settings.Hour:00}:{settings.Minute:00}",
+        ScheduleKind.Daily => $"ежедн. {Times(settings, ", ")}",
+        ScheduleKind.Weekly when settings.WeeklyDays.Count == 1 => $"{DayShort(settings.WeeklyDay)} {Times(settings, ", ")}",
+        ScheduleKind.Weekly => $"{settings.WeeklyDays.Count} дн. {Times(settings, ", ")}",
         _ => ""
     };
+
+    private static string Times(ScheduleSettings rule, string separator = " и ") =>
+        string.Join(separator, rule.RunTimes().Select(minutes => $"{minutes / 60:00}:{minutes % 60:00}"));
 
     public static string DayShort(int day) => DaysShort[Math.Clamp(day, 0, 6)];
 

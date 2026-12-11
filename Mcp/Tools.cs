@@ -47,23 +47,26 @@ public static class ToolRegistry
         Title = "Список виртуальных машин",
         Description =
             "Возвращает список виртуальных машин Hyper-V на этом компьютере: имя, состояние, " +
-            "число процессоров, память, диски, тип контрольной точки и имя сетевого коммутатора. " +
+            "процессоры, память, диски, тип контрольной точки, сетевой коммутатор, расписание и флаг автобэкапа. " +
             "Нужны права администратора: без них Hyper-V недоступен и приходит понятная ошибка.",
         Method = "GET",
         Path = "/api/vms",
         Tag = "Виртуальные машины",
         Schema = Schema.Object(),
-        Handler = (_, _, _) =>
+        Handler = (ctx, _, _) =>
         {
             var (ok, vms, err) = HyperV.ListVms();
             if (!ok) return Task.FromResult(ToolResult.Fail(HyperVFriendly(err)));
 
+            var settings = ctx.ReloadSettings();
             var items = new JsonArray();
             foreach (var vm in vms)
             {
                 items.Add(new JsonObject
                 {
                     ["name"] = vm.Name,
+                    ["enabled"] = settings.SelectedVms.Contains(vm.Name, StringComparer.OrdinalIgnoreCase),
+                    ["schedule"] = settings.PerVmSettings(vm.Name) is { } rule ? ScheduleToJson(rule) : null,
                     ["id"] = vm.Id,
                     ["state"] = vm.State,
                     ["generation"] = vm.Generation,
@@ -92,7 +95,7 @@ public static class ToolRegistry
         Name = "list_backups",
         Title = "Список резервных копий",
         Description =
-            "Ищет копии во всех папках копий (общей и индивидуальных для отдельных ВМ) и возвращает " +
+            "Ищет копии в папках ВМ и в прежней папке копий и возвращает " +
             "список: имя машины, дату, тип (экспорт Hyper-V или контрольная точка), объём, папку и " +
             "описание консистентности. Необязательный параметр vm ограничивает список копиями одной машины. " +
             "Находятся и копии машин, которых больше нет в Hyper-V.",
@@ -265,60 +268,35 @@ public static class ToolRegistry
         Name = "get_schedule",
         Title = "Показать расписание копирования",
         Description =
-            "Возвращает текущее расписание копирования: общее для всех машин и, если указана машина (vm), " +
-            "собственное расписание этой ВМ. Режимы: disabled (выключено), daily (ежедневно), " +
-            "every_minutes (каждые N минут), weekly (по выбранным дням недели).",
+            "Возвращает расписание и флаг автобэкапа одной ВМ (vm) или список всех правил (rules). " +
+            "Если у машины нет правила, schedule равен null. Для daily и weekly доступны два времени запуска.",
         Method = "GET",
         Path = "/api/schedule",
         Tag = "Расписание",
         Query = new[] { "vm" },
         Schema = Schema.Object(
-            ("vm", Schema.Str("Имя виртуальной машины — показать её собственное расписание (необязательно)."), false)),
-        Handler = (ctx, args, _) =>
-        {
-            var settings = ctx.ReloadSettings();
-            var vm = Str(args, "vm");
-
-            var result = new JsonObject
-            {
-                ["global"] = ScheduleToJson(settings)
-            };
-
-            if (vm.Length > 0)
-            {
-                var perVm = settings.PerVmSettings(vm);
-                result["perVm"] = perVm == null
-                    ? null
-                    : ScheduleToJson(settings.ForVm(vm));
-                result["hasOwnSchedule"] = perVm?.UseOwnSchedule == true;
-            }
-
-            var selected = new JsonArray();
-            foreach (var name in settings.SelectedVms) selected.Add(name);
-            result["selectedVms"] = selected;
-
-            return Task.FromResult(ToolResult.Success(result));
-        }
+            ("vm", Schema.Str("Имя виртуальной машины. Без имени выдаются все расписания."), false)),
+        Handler = (ctx, args, _) => ReadRules(ctx, args, includeSettings: false)
     };
 
     private static ToolDef SetSchedule() => new()
     {
         Name = "set_schedule",
-        Title = "Изменить расписание копирования",
+        Title = "Изменить расписание копирования ВМ",
         Description =
-            "Меняет время или периодичность копирования. Без параметра vm меняется общее расписание " +
-            "для всех машин; с параметром vm — собственное расписание этой машины (остальные общие " +
-            "настройки при этом не меняются). Виды расписания: disabled, daily (час и минута), " +
-            "every_minutes (интервал в минутах), weekly (выбранные дни недели, час и минута). " +
-            "Изменения сразу применяются работающей программой.",
+            "Меняет расписание одной ВМ. Ежедневно (daily) и по дням недели (weekly) можно задать " +
+            "второй запуск в те же дни. Также доступны интервал (every_minutes) и отключение расписания (disabled). " +
+            "Без enabled состояние автобэкапа не меняется. Для новой ВМ укажите enabled=true, чтобы включить его.",
         Method = "PUT",
         Path = "/api/schedule",
         Tag = "Расписание",
         Schema = Schema.Object(
-            ("vm", Schema.Str("Имя виртуальной машины (необязательно) — задать расписание только ей."), false),
-            ("kind", Schema.Enum("Вид расписания.", new[] { "disabled", "daily", "every_minutes", "weekly" }), true),
+            ("vm", Schema.Str("Имя виртуальной машины."), true),
+            ("kind", Schema.Enum("Вид расписания.", new[] { "daily", "weekly", "every_minutes", "disabled" }), true),
+            ("enabled", Schema.Bool("Включить или выключить автобэкап этой ВМ.", null), false),
             ("hour", Schema.Int("Час запуска (0-23).", null, 0, 23), false),
             ("minute", Schema.Int("Минута запуска (0-59).", null, 0, 59), false),
+            ("secondTime", Schema.Str("Второй запуск в формате HH:mm, например 19:30. Пустая строка отменяет его."), false),
             ("everyMinutes", Schema.Int("Интервал в минутах для вида every_minutes.", null, 1, 43200), false),
             ("weeklyDay", Schema.Int("Один день недели. 0 — воскресенье, 6 — суббота.", null, 0, 6), false),
             ("weeklyDays", new JsonObject
@@ -329,50 +307,50 @@ public static class ToolRegistry
             }, false)),
         Handler = (ctx, args, _) =>
         {
+            if (ValidateRuleArgs("set_schedule", args) is { } error)
+                return Task.FromResult(ToolResult.Fail(error));
+            var vm = Str(args, "vm").Trim();
+            if (vm.Length == 0) return Task.FromResult(ToolResult.Fail("Укажите имя виртуальной машины (vm)."));
+            if (!TryParseKind(Str(args, "kind"), out var kind))
+                return Task.FromResult(ToolResult.Fail("Укажите kind: disabled, daily, every_minutes или weekly."));
+
             var settings = ctx.ReloadSettings();
-            var vm = Str(args, "vm");
-            var kindText = Str(args, "kind").ToLowerInvariant();
-
-            if (!TryParseKind(kindText, out var kind))
-                return Task.FromResult(ToolResult.Fail(
-                    "Неизвестный вид расписания: " + kindText + ". Допустимо: disabled, daily, every_minutes, weekly."));
-
-            var current = settings.ForVm(vm);
-            var days = current.WeeklyDays;
-            if (args.ContainsKey("weeklyDays"))
+            var rule = settings.CreateRule(vm);
+            rule.Schedule = kind;
+            rule.Hour = args["hour"]?.GetValue<int>() ?? rule.Hour;
+            rule.Minute = args["minute"]?.GetValue<int>() ?? rule.Minute;
+            rule.EveryMinutes = args["everyMinutes"]?.GetValue<int>() ?? rule.EveryMinutes;
+            if (args["weeklyDays"] is JsonArray days)
             {
-                if (args["weeklyDays"] is not JsonArray { Count: > 0 } array ||
-                    array.Any(node => node is not JsonValue value || !value.TryGetValue<int>(out var day) || day is < 0 or > 6))
-                    return Task.FromResult(ToolResult.Fail("weeklyDays должен содержать хотя бы один день недели, целые числа от 0 до 6."));
-                days = array.Select(node => node!.GetValue<int>()).ToArray();
+                if (days.Count == 0 || days.Any(node => node is not JsonValue value ||
+                    !value.TryGetValue<int>(out var day) || day is < 0 or > 6))
+                    return Task.FromResult(ToolResult.Fail("Укажите в weeklyDays хотя бы один день недели, целые числа от 0 до 6."));
+                rule.WeeklyDays = days.Select(day => day!.GetValue<int>()).ToArray();
             }
-            else if (Has(args, "weeklyDay"))
+            else if (args["weeklyDay"] is { } day)
+                rule.WeeklyDays = [day.GetValue<int>()];
+            if (kind == ScheduleKind.Weekly && rule.WeeklyDays.Count == 0)
+                return Task.FromResult(ToolResult.Fail("Выберите хотя бы один день недели."));
+
+            if (args["secondTime"] is { } second)
             {
-                days = [Math.Clamp(Int(args, "weeklyDay", current.WeeklyDay), 0, 6)];
+                var text = second.GetValue<string>();
+                if (text.Length == 0)
+                    rule.SecondRunMinutes = null;
+                else if (kind is not (ScheduleKind.Daily or ScheduleKind.Weekly))
+                    return Task.FromResult(ToolResult.Fail("Второй запуск доступен только для daily и weekly."));
+                else if (TimeSpan.TryParseExact(text, @"hh\:mm", System.Globalization.CultureInfo.InvariantCulture, out var time))
+                    rule.SecondRunMinutes = (int)time.TotalMinutes;
+                else
+                    return Task.FromResult(ToolResult.Fail("Укажите secondTime в формате HH:mm или пустую строку."));
             }
+            if (kind is not (ScheduleKind.Daily or ScheduleKind.Weekly))
+                rule.SecondRunMinutes = null;
+            if (rule.SecondRunMinutes == rule.Hour * 60 + rule.Minute)
+                return Task.FromResult(ToolResult.Fail("Время первого и второго запуска должно различаться."));
 
-            ScheduleSettings target = settings;
-            if (vm.Length > 0)
-            {
-                var perVm = settings.PerVmSettings(vm) ?? new VmSettings();
-                perVm.UseOwnSchedule = true;
-                settings.SetPerVm(vm, perVm);
-                target = perVm;
-            }
-            target.Schedule = kind;
-            target.Hour = Math.Clamp(Int(args, "hour", current.Hour), 0, 23);
-            target.Minute = Math.Clamp(Int(args, "minute", current.Minute), 0, 59);
-            target.EveryMinutes = Math.Clamp(Int(args, "everyMinutes", current.EveryMinutes), 1, 43200);
-            target.WeeklyDays = days;
-
-            ctx.SaveSettings(settings);
-
-            return Task.FromResult(ToolResult.Success(new JsonObject
-            {
-                ["scope"] = vm.Length > 0 ? vm : "все машины",
-                ["schedule"] = ScheduleToJson(target),
-                ["description"] = ScheduleText.Describe(target)
-            }));
+            SaveRule(ctx, settings, vm, rule, args);
+            return Task.FromResult(ToolResult.Success(RuleToJson(settings, vm, includeSettings: false)));
         }
     };
 
@@ -456,106 +434,104 @@ public static class ToolRegistry
     private static ToolDef GetSettings() => new()
     {
         Name = "get_settings",
-        Title = "Показать настройки программы",
+        Title = "Показать настройки программы или правило ВМ",
         Description =
-            "Возвращает текущие настройки программы: папка копий, сколько копий хранить, " +
-            "ограничение скорости, режим копирования, папка временного экспорта, расписание, " +
-            "сетевая папка и FTP (без паролей), список машин в автобэкапе и индивидуальные настройки ВМ.",
+            "С параметром vm возвращает правило одной ВМ. Без vm показывает настройки программы, " +
+            "параметры подключений без паролей и список правил (rules) с флагами автобэкапа.",
         Method = "GET",
         Path = "/api/settings",
         Tag = "Настройки",
-        Schema = Schema.Object(),
-        Handler = (ctx, _, _) =>
-        {
-            var settings = ctx.ReloadSettings();
-            return Task.FromResult(ToolResult.Success(SettingsToJson(settings)));
-        }
+        Query = new[] { "vm" },
+        Schema = Schema.Object(
+            ("vm", Schema.Str("Имя виртуальной машины, если нужно только её правило."), false)),
+        Handler = (ctx, args, _) => ReadRules(ctx, args, includeSettings: true)
     };
 
     private static ToolDef UpdateSettings() => new()
     {
         Name = "update_settings",
-        Title = "Изменить настройки программы",
+        Title = "Изменить настройки программы или правило ВМ",
         Description =
-            "Меняет общие настройки программы. Менять можно только перечисленные поля — остальные " +
-            "останутся как были. Папка копий (backupRoot), число хранимых копий (keepCopies), " +
-            "ограничение скорости в МБ/с (speedLimitMBps, 0 — без ограничения), режим копирования " +
-            "(mode: checkpoint_throttled, vm_export, hot_export), папка временного экспорта " +
-            "(exportTempRoot), хранение локальной копии после отправки в сеть (keepLocalCopy), " +
-            "срок хранения журнала в днях (logRetentionDays), включение автобэкапа для машин (selectedVms).",
+            "С параметром vm меняет только указанные поля правила этой ВМ. Чтобы включить автобэкап, " +
+            "укажите enabled=true. Время и дни задаются через set_schedule. Без vm можно изменить " +
+            "только срок хранения журнала (logRetentionDays), отдельным запросом.",
         Method = "PUT",
         Path = "/api/settings",
         Tag = "Настройки",
         Schema = Schema.Object(
-            ("backupRoot", Schema.Str("Папка для копий."), false),
-            ("keepCopies", Schema.Int("Сколько копий хранить на каждую машину.", null, 1, 999), false),
+            ("vm", Schema.Str("Имя виртуальной машины. Обязательно при изменении её правила."), false),
+            ("enabled", Schema.Bool("Включить или выключить автобэкап ВМ.", null), false),
+            ("backupRoot", Schema.Str("Папка для копий ВМ."), false),
+            ("keepCopies", Schema.Int("Сколько копий хранить для ВМ.", null, 1, 999), false),
             ("speedLimitMBps", Schema.Int("Ограничение скорости копирования, МБ/с (0 — без ограничения).", null, 0, 100000), false),
             ("mode", Schema.Enum("Режим копирования.", new[] { "checkpoint_throttled", "vm_export", "hot_export" }), false),
-            ("exportTempRoot", Schema.Str("Папка для временного экспорта Hyper-V."), false),
-            ("keepLocalCopy", Schema.Bool("Хранить локальную копию после отправки в сеть/FTP."), false),
-            ("logRetentionDays", Schema.Int("Срок хранения файлов журнала в днях (0 — хранить всё).", null, 0, 3650), false),
-            ("selectedVms", Schema.Str("Машины для автобэкапа через запятую."), false)),
+            ("exportTempRoot", Schema.Str("Папка временного экспорта. Пустая строка — системная папка."), false),
+            ("useProductionCheckpoint", Schema.Bool("Использовать контрольную точку Production.", null), false),
+            ("runOnStart", Schema.Bool("Копировать ВМ при запуске программы.", null), false),
+            ("keepLocalCopy", Schema.Bool("Сохранить локальную копию после отправки в сеть или на FTP.", null), false),
+            ("networkEnabled", Schema.Bool("Передавать копии ВМ в сетевую папку.", null), false),
+            ("networkPath", Schema.Str("Сетевая папка ВМ в формате UNC."), false),
+            ("ftpEnabled", Schema.Bool("Передавать копии ВМ на настроенный FTP-сервер.", null), false),
+            ("ftpRemoteDir", Schema.Str("Каталог этой ВМ на FTP-сервере."), false),
+            ("logRetentionDays", Schema.Int("Срок хранения журнала в днях, без vm (0 — хранить всё).", null, 0, 3650), false)),
         Handler = (ctx, args, _) =>
         {
-            var settings = ctx.ReloadSettings();
-            var changed = new JsonArray();
-
-            if (Has(args, "backupRoot"))
-            {
-                settings.BackupRoot = Str(args, "backupRoot").Trim();
-                changed.Add("backupRoot");
-            }
-            if (Has(args, "keepCopies"))
-            {
-                settings.KeepCopies = Math.Clamp(Int(args, "keepCopies", settings.KeepCopies), 1, 999);
-                changed.Add("keepCopies");
-            }
-            if (Has(args, "speedLimitMBps"))
-            {
-                settings.SpeedLimitMBps = Math.Clamp(Int(args, "speedLimitMBps", settings.SpeedLimitMBps), 0, 100000);
-                changed.Add("speedLimitMBps");
-            }
-            if (Has(args, "mode"))
-            {
-                var mode = Str(args, "mode").ToLowerInvariant();
-                if (!TryParseMode(mode, out var parsed))
-                    return Task.FromResult(ToolResult.Fail(
-                        "Неизвестный режим копирования: " + mode +
-                        ". Допустимо: checkpoint_throttled, vm_export, hot_export."));
-                settings.Mode = parsed;
-                changed.Add("mode");
-            }
-            if (Has(args, "exportTempRoot"))
-            {
-                settings.ExportTempRoot = Str(args, "exportTempRoot").Trim();
-                changed.Add("exportTempRoot");
-            }
-            if (Has(args, "keepLocalCopy"))
-            {
-                settings.KeepLocalCopy = Bool(args, "keepLocalCopy", settings.KeepLocalCopy);
-                changed.Add("keepLocalCopy");
-            }
-            if (Has(args, "logRetentionDays"))
-            {
-                settings.LogRetentionDays = Math.Clamp(Int(args, "logRetentionDays", settings.LogRetentionDays), 0, 3650);
-                changed.Add("logRetentionDays");
-            }
-            if (Has(args, "selectedVms"))
-            {
-                var list = Str(args, "selectedVms")
-                    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-                settings.SelectedVms = list.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-                changed.Add("selectedVms");
-            }
-
+            if (ValidateRuleArgs("update_settings", args) is { } error)
+                return Task.FromResult(ToolResult.Fail(error));
+            var vm = Str(args, "vm").Trim();
+            var changed = new JsonArray(args.Where(p => p.Key != "vm").Select(p => (JsonNode?)p.Key).ToArray());
             if (changed.Count == 0)
                 return Task.FromResult(ToolResult.Fail("Не указано ни одно поле для изменения."));
 
-            ctx.SaveSettings(settings);
+            var settings = ctx.ReloadSettings();
+            if (vm.Length == 0)
+            {
+                if (changed.Count != 1 || args["logRetentionDays"] == null)
+                    return Task.FromResult(ToolResult.Fail("Для изменения правила укажите имя виртуальной машины (vm)."));
+                settings.LogRetentionDays = args["logRetentionDays"]!.GetValue<int>();
+                ctx.SaveSettings(settings);
+            }
+            else
+            {
+                if (args.ContainsKey("logRetentionDays"))
+                    return Task.FromResult(ToolResult.Fail("Измените logRetentionDays отдельным запросом без vm."));
+                var rule = settings.CreateRule(vm);
+                if (args["mode"] is { } mode)
+                {
+                    if (!TryParseMode(mode.GetValue<string>(), out var parsed))
+                        return Task.FromResult(ToolResult.Fail("Укажите mode: checkpoint_throttled, vm_export или hot_export."));
+                    rule.Mode = parsed;
+                }
+                rule.BackupRoot = args["backupRoot"]?.GetValue<string>().Trim() ?? rule.BackupRoot;
+                rule.KeepCopies = args["keepCopies"]?.GetValue<int>() ?? rule.KeepCopies;
+                rule.SpeedLimitMBps = args["speedLimitMBps"]?.GetValue<int>() ?? rule.SpeedLimitMBps;
+                rule.ExportTempRoot = args["exportTempRoot"]?.GetValue<string>().Trim() ?? rule.ExportTempRoot;
+                rule.UseProductionCheckpoint = args["useProductionCheckpoint"]?.GetValue<bool>() ?? rule.UseProductionCheckpoint;
+                rule.RunOnStart = args["runOnStart"]?.GetValue<bool>() ?? rule.RunOnStart;
+                rule.KeepLocalCopy = args["keepLocalCopy"]?.GetValue<bool>() ?? rule.KeepLocalCopy;
+                rule.NetworkEnabled = args["networkEnabled"]?.GetValue<bool>() ?? rule.NetworkEnabled;
+                rule.NetworkPath = args["networkPath"]?.GetValue<string>().Trim() ?? rule.NetworkPath;
+                rule.FtpEnabled = args["ftpEnabled"]?.GetValue<bool>() ?? rule.FtpEnabled;
+                rule.FtpRemoteDir = args["ftpRemoteDir"]?.GetValue<string>().Trim() ?? rule.FtpRemoteDir;
+
+                if (string.IsNullOrWhiteSpace(rule.BackupRoot))
+                    return Task.FromResult(ToolResult.Fail("Укажите папку для копий ВМ (backupRoot)."));
+                if (rule.NetworkEnabled == true && (args.ContainsKey("networkEnabled") || args.ContainsKey("networkPath")) &&
+                    NetworkShare.UncRoot(rule.NetworkPath).Length == 0)
+                    return Task.FromResult(ToolResult.Fail("Укажите сетевую папку ВМ (networkPath) в формате UNC."));
+                if (args["ftpEnabled"]?.GetValue<bool>() == true && string.IsNullOrWhiteSpace(settings.FtpHost))
+                    return Task.FromResult(ToolResult.Fail("Сначала задайте FTP-сервер в настройках подключений."));
+                if (rule.FtpEnabled == true && (args.ContainsKey("ftpEnabled") || args.ContainsKey("ftpRemoteDir")) &&
+                    string.IsNullOrWhiteSpace(rule.FtpRemoteDir))
+                    return Task.FromResult(ToolResult.Fail("Укажите каталог ВМ на FTP-сервере (ftpRemoteDir)."));
+
+                SaveRule(ctx, settings, vm, rule, args);
+            }
+
             return Task.FromResult(ToolResult.Success(new JsonObject
             {
                 ["changed"] = changed,
-                ["settings"] = SettingsToJson(settings)
+                ["settings"] = vm.Length == 0 ? SettingsToJson(settings) : RuleToJson(settings, vm, includeSettings: true)
             }));
         }
     };
@@ -585,7 +561,9 @@ public static class ToolRegistry
                 ["hyperVAvailable"] = okAccess,
                 ["hyperVError"] = okAccess ? "" : HyperVFriendly(accessError),
                 ["settingsPath"] = SettingsStore.SettingsPath,
-                ["backupRoot"] = settings.BackupRoot,
+                ["backupRoots"] = new JsonArray(settings.PerVm.Values.Select(rule => rule.BackupRoot)
+                    .Prepend(settings.BackupRoot).Where(path => !string.IsNullOrWhiteSpace(path))
+                    .Distinct(StringComparer.OrdinalIgnoreCase).Select(path => (JsonNode?)path).ToArray()),
                 ["copiesFound"] = copies.Count,
                 ["runningJobs"] = ctx.Jobs.Count,
                 ["note"] = okAccess
@@ -722,6 +700,7 @@ public static class ToolRegistry
             ["kind"] = KindName(s.Schedule),
             ["hour"] = s.Hour,
             ["minute"] = s.Minute,
+            ["secondTime"] = s.SecondRunMinutes is int time ? $"{time / 60:00}:{time % 60:00}" : "",
             ["everyMinutes"] = s.EveryMinutes,
             ["weeklyDay"] = s.WeeklyDay,
             ["weeklyDays"] = new JsonArray(s.WeeklyDays.Select(day => (JsonNode?)day).ToArray()),
@@ -747,57 +726,98 @@ public static class ToolRegistry
         _ => "hot_export"
     };
 
-    private static JsonObject SettingsToJson(AppSettings s)
+    private static Task<ToolResult> ReadRules(ToolContext ctx, JsonObject args, bool includeSettings)
     {
-        var perVm = new JsonArray();
-        foreach (var pair in s.PerVm)
-        {
-            perVm.Add(new JsonObject
-            {
-                ["vmName"] = pair.Key,
-                ["useOwnSchedule"] = pair.Value.UseOwnSchedule,
-                ["schedule"] = KindName(pair.Value.Schedule),
-                ["hour"] = pair.Value.Hour,
-                ["minute"] = pair.Value.Minute,
-                ["everyMinutes"] = pair.Value.EveryMinutes,
-                ["weeklyDay"] = pair.Value.WeeklyDay,
-                ["weeklyDays"] = new JsonArray(pair.Value.WeeklyDays.Select(day => (JsonNode?)day).ToArray()),
-                ["speedLimitMBps"] = pair.Value.SpeedLimitMBps,
-                ["keepCopies"] = pair.Value.KeepCopies,
-                ["mode"] = pair.Value.Mode.HasValue ? ModeName(pair.Value.Mode.Value) : null,
-                ["backupRoot"] = pair.Value.BackupRoot,
-                ["keepLocalCopy"] = pair.Value.KeepLocalCopy
-            });
-        }
+        if (ValidateRuleArgs(includeSettings ? "get_settings" : "get_schedule", args) is { } error)
+            return Task.FromResult(ToolResult.Fail(error));
+        var settings = ctx.ReloadSettings();
+        var vm = Str(args, "vm").Trim();
+        if (vm.Length > 0)
+            return Task.FromResult(ToolResult.Success(RuleToJson(settings, vm, includeSettings)));
 
-        var selected = new JsonArray();
-        foreach (var name in s.SelectedVms) selected.Add(name);
+        var result = includeSettings
+            ? SettingsToJson(settings)
+            : new JsonObject { ["rules"] = RulesToJson(settings, includeSettings: false) };
+        return Task.FromResult(ToolResult.Success(result));
+    }
 
-        return new JsonObject
+    private static void SaveRule(ToolContext ctx, AppSettings settings, string vm, VmSettings rule, JsonObject args)
+    {
+        settings.SetPerVm(vm, rule);
+        if (args["enabled"] is { } enabled) settings.SetAutoBackup(vm, enabled.GetValue<bool>());
+        ctx.SaveSettings(settings);
+    }
+
+    private static JsonArray RulesToJson(AppSettings settings, bool includeSettings) =>
+        new(settings.PerVm.Keys.Select(vm => (JsonNode)RuleToJson(settings, vm, includeSettings)).ToArray());
+
+    private static JsonObject RuleToJson(AppSettings settings, string vm, bool includeSettings)
+    {
+        var rule = settings.PerVmSettings(vm);
+        var result = new JsonObject
         {
-            ["backupRoot"] = s.BackupRoot,
-            ["keepCopies"] = s.KeepCopies,
-            ["speedLimitMBps"] = s.SpeedLimitMBps,
-            ["mode"] = ModeName(s.Mode),
-            ["exportTempRoot"] = s.ExportTempRoot,
-            ["keepLocalCopy"] = s.KeepLocalCopy,
-            ["logRetentionDays"] = s.LogRetentionDays,
-            ["minimizeToTray"] = s.MinimizeToTray,
-            ["runOnStart"] = s.RunOnStart,
-            ["useProductionCheckpoint"] = s.UseProductionCheckpoint,
-            ["networkEnabled"] = s.NetworkEnabled,
-            ["networkPath"] = s.NetworkPath,
-            ["networkUser"] = s.NetworkUser,
-            ["ftpEnabled"] = s.FtpEnabled,
-            ["ftpHost"] = s.FtpHost,
-            ["ftpPort"] = s.FtpPort,
-            ["ftpUser"] = s.FtpUser,
-            ["ftpRemoteDir"] = s.FtpRemoteDir,
-            ["schedule"] = ScheduleToJson(s),
-            ["selectedVms"] = selected,
-            ["perVm"] = perVm,
-            ["settingsPath"] = SettingsStore.SettingsPath
+            ["vm"] = vm,
+            ["enabled"] = settings.SelectedVms.Contains(vm, StringComparer.OrdinalIgnoreCase),
+            ["schedule"] = rule == null ? null : ScheduleToJson(rule)
         };
+        if (!includeSettings || rule == null) return result;
+
+        var s = settings.ForVm(vm);
+        result["backupRoot"] = s.BackupRoot;
+        result["keepCopies"] = s.KeepCopies;
+        result["speedLimitMBps"] = s.SpeedLimitMBps;
+        result["mode"] = ModeName(s.Mode);
+        result["exportTempRoot"] = s.ExportTempRoot;
+        result["useProductionCheckpoint"] = s.UseProductionCheckpoint;
+        result["runOnStart"] = s.RunOnStart;
+        result["keepLocalCopy"] = s.KeepLocalCopy;
+        result["networkEnabled"] = s.NetworkEnabled;
+        result["networkPath"] = s.NetworkPath;
+        result["ftpEnabled"] = s.FtpEnabled;
+        result["ftpRemoteDir"] = s.FtpRemoteDir;
+        return result;
+    }
+
+    private static JsonObject SettingsToJson(AppSettings s) => new()
+    {
+        ["logRetentionDays"] = s.LogRetentionDays,
+        ["minimizeToTray"] = s.MinimizeToTray,
+        ["autoStart"] = s.AutoStart,
+        ["mcpEnabled"] = s.McpEnabled,
+        ["mcpPort"] = s.McpPort,
+        ["networkUser"] = s.NetworkUser,
+        ["ftpHost"] = s.FtpHost,
+        ["ftpPort"] = s.FtpPort,
+        ["ftpUser"] = s.FtpUser,
+        ["ftpPassive"] = s.FtpPassive,
+        ["ftpTlsMode"] = s.FtpTlsMode,
+        ["ftpSkipCertificateValidation"] = s.FtpSkipCertificateValidation,
+        ["rules"] = RulesToJson(s, includeSettings: true),
+        ["settingsPath"] = SettingsStore.SettingsPath
+    };
+
+    // Оба транспорта передают аргументы без проверки по схеме. Ошибки в полях
+    // правила нельзя молча заменять значениями по умолчанию или пропускать.
+    private static string? ValidateRuleArgs(string toolName, JsonObject args)
+    {
+        var properties = Find(toolName)!.Schema["properties"]!.AsObject();
+        foreach (var (key, node) in args)
+        {
+            if (properties[key] is not JsonObject schema)
+                return $"Неизвестное поле {key}.";
+            var valid = schema["type"]!.GetValue<string>() switch
+            {
+                "string" => node is JsonValue text && text.TryGetValue<string>(out _),
+                "boolean" => node is JsonValue flag && flag.TryGetValue<bool>(out _),
+                "integer" => node is JsonValue number && number.TryGetValue<int>(out var n) &&
+                    n >= schema["minimum"]!.GetValue<int>() && n <= schema["maximum"]!.GetValue<int>(),
+                "array" => node is JsonArray,
+                _ => false
+            };
+            if (!valid) return $"Некорректное значение {key}. {schema["description"]}";
+        }
+        return args.ContainsKey("vm") && string.IsNullOrWhiteSpace(Str(args, "vm"))
+            ? "Укажите непустое имя виртуальной машины (vm)." : null;
     }
 
     private static string Str(JsonObject args, string name)
@@ -847,9 +867,6 @@ public static class ToolRegistry
             return fallback;
         }
     }
-
-    private static bool Has(JsonObject args, string name) =>
-        args.TryGetPropertyValue(name, out var node) && node != null;
 
     /// <summary>Понятный текст ошибки Hyper-V (в том числе про права администратора).</summary>
     internal static string HyperVFriendly(string error)

@@ -3,8 +3,7 @@ namespace HvBackup;
 /// <summary>
 /// Планировщик периодических копий.
 /// <para>
-/// Расписание может быть общим для всех машин и/или собственным у отдельных ВМ
-/// (настраивается шестерёнкой в списке машин). Планировщик сам вычисляет, какие
+/// Для каждой ВМ используется её собственное правило. Планировщик вычисляет, какие
 /// машины «должны» запуститься, и передаёт их список в событие <see cref="Due"/>.
 /// </para>
 /// <para>
@@ -18,15 +17,10 @@ namespace HvBackup;
 public sealed class BackupScheduler : IDisposable
 {
     private readonly AppSettings _settings;
-    private System.Threading.Timer? _timer;
+    private System.Windows.Forms.Timer? _timer;
 
     /// <summary>Время следующего запуска по каждой ВМ (null — запусков не будет).</summary>
     private readonly Dictionary<string, DateTime?> _nextByVm = new(StringComparer.OrdinalIgnoreCase);
-
-    /// <summary>Время последнего фактического запуска по каждой ВМ — якорь для «каждые N минут».</summary>
-    private readonly Dictionary<string, DateTime> _lastRunByVm = new(StringComparer.OrdinalIgnoreCase);
-
-    private bool _firing;
 
     /// <summary>Машины, которым пора копироваться.</summary>
     public event Action<IReadOnlyList<string>>? Due;
@@ -55,11 +49,15 @@ public sealed class BackupScheduler : IDisposable
     public DateTime? NextRunFor(string vmName) =>
         _nextByVm.TryGetValue(vmName, out var value) ? value : null;
 
-    public void Start()
+    public void Start(Func<bool> isBusy)
     {
         Recalculate();
         _timer?.Dispose();
-        _timer = new System.Threading.Timer(_ => Tick(), null, 5000, 5000);
+        // Те же правила правит форма. Проверяем их в её потоке и сохраняем
+        // наступивший срок, пока предыдущая копия ещё выполняется.
+        _timer = new System.Windows.Forms.Timer { Interval = 5000 };
+        _timer.Tick += (_, _) => { if (!isBusy()) Tick(); };
+        _timer.Start();
     }
 
     public void Stop()
@@ -84,24 +82,18 @@ public sealed class BackupScheduler : IDisposable
 
     private void Tick()
     {
-        if (_firing) return;
-
         var due = CollectDue(DateTime.Now);
         if (due.Count == 0) return;
 
-        _firing = true;
-        try
+        var now = DateTime.Now;
+        foreach (var vm in due)
         {
-            foreach (var vm in due) MarkRun(vm);
-            _settings.LastRunUtc = DateTime.UtcNow;
-            SettingsStore.Save(_settings);
-            Due?.Invoke(due);
+            var rule = _settings.PerVmSettings(vm);
+            if (rule != null) rule.LastRunUtc = now.ToUniversalTime();
+            _nextByVm[vm] = ComputeNextFor(now, vm);
         }
-        finally
-        {
-            _firing = false;
-            Recalculate();
-        }
+        SettingsStore.Save(_settings);
+        Due?.Invoke(due);
     }
 
     /// <summary>
@@ -131,7 +123,7 @@ public sealed class BackupScheduler : IDisposable
                 {
                     // После сна запускаем пропущенную копию только в выбранный день
                     // и только когда подошло время сегодняшнего запуска.
-                    stored = ComputeNext(now.Date.AddTicks(-1), effective, vm);
+                    stored = NextScheduledTime(now.Date.AddTicks(-1), effective);
                     _nextByVm[vm] = stored;
                     if (stored == null || now < stored) continue;
                 }
@@ -142,76 +134,35 @@ public sealed class BackupScheduler : IDisposable
         return due;
     }
 
-    /// <summary>Отмечает, что ВМ только что копировалась — это якорь для «каждые N минут».</summary>
-    private void MarkRun(string vmName)
-    {
-        var now = DateTime.UtcNow;
-        _lastRunByVm[vmName] = now;
-
-        // Якорь сохраняем и в настройках ВМ, чтобы «каждые N минут» не сбивалось
-        // после перезапуска программы. Запись создаётся только если она уже есть:
-        // пустая запись выглядела бы в диалоге как «включены отдельные настройки».
-        var v = _settings.PerVmSettings(vmName);
-        if (v != null) v.LastRunUtc = now;
-    }
-
-    /// <summary>Расчёт времени следующего запуска по общим настройкам.</summary>
-    public DateTime? ComputeNext(DateTime now) => ComputeNext(now, _settings, null);
-
-    /// <summary>Расчёт времени следующего запуска по конкретной ВМ (с учётом её настроек).</summary>
+    /// <summary>Без правила машина не участвует в плановом копировании.</summary>
     public DateTime? ComputeNextFor(DateTime now, string vmName)
     {
-        var eff = _settings.ForVm(vmName);
-        return ComputeNext(now, eff, vmName);
+        var rule = _settings.PerVmSettings(vmName);
+        return rule == null ? null : NextScheduledTime(now, rule);
     }
 
-    private DateTime? ComputeNext(DateTime now, AppSettings s, string? vmName)
+    public static DateTime? NextScheduledTime(DateTime now, ScheduleSettings rule)
     {
-        switch (s.Schedule)
+        if (rule.Schedule == ScheduleKind.EveryMinutes)
         {
-            case ScheduleKind.Disabled:
-                return null;
-
-            case ScheduleKind.EveryMinutes:
-            {
-                var anchor = LastRun(vmName) ?? now.AddMinutes(-s.EveryMinutes);
-                var next = anchor.AddMinutes(s.EveryMinutes);
-                if (next <= now) next = now.AddMinutes(s.EveryMinutes);
-                return next;
-            }
-
-            case ScheduleKind.Daily:
-            {
-                var t = now.Date.AddHours(s.Hour).AddMinutes(s.Minute);
-                if (t <= now) t = t.AddDays(1);
-                return t;
-            }
-
-            case ScheduleKind.Weekly:
-            {
-                var t = now.Date.AddHours(s.Hour).AddMinutes(s.Minute);
-                if (t <= now) t = t.AddDays(1);
-                var days = s.WeeklyDays;
-                for (var i = 0; i < 7; i++, t = t.AddDays(1))
-                    if (days.Contains((int)t.DayOfWeek)) return t;
-                return null;
-            }
-
-            default:
-                return null;
+            var last = (rule as VmSettings)?.LastRunUtc?.ToLocalTime();
+            var next = last?.AddMinutes(rule.EveryMinutes);
+            return next > now ? next : now.AddMinutes(rule.EveryMinutes);
         }
-    }
-
-    /// <summary>Время последнего запуска: своё у ВМ или общее.</summary>
-    private DateTime? LastRun(string? vmName)
-    {
-        if (vmName != null)
+        if (rule.Schedule is not (ScheduleKind.Daily or ScheduleKind.Weekly)) return null;
+        var times = rule.RunTimes();
+        var days = rule.WeeklyDays;
+        for (var offset = 0; offset <= 7; offset++)
         {
-            if (_lastRunByVm.TryGetValue(vmName, out var mem)) return mem.ToLocalTime();
-            var v = _settings.PerVmSettings(vmName);
-            if (v?.LastRunUtc != null) return v.LastRunUtc.Value.ToLocalTime();
+            var date = now.Date.AddDays(offset);
+            if (rule.Schedule == ScheduleKind.Weekly && !days.Contains((int)date.DayOfWeek)) continue;
+            foreach (var minutes in times)
+            {
+                var candidate = date.AddMinutes(minutes);
+                if (candidate > now) return candidate;
+            }
         }
-        return _settings.LastRunUtc?.ToLocalTime();
+        return null;
     }
 
     public void Dispose() => _timer?.Dispose();

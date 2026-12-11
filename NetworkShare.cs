@@ -71,33 +71,25 @@ public static class NetworkShare
     public static async Task<long> MirrorAsync(string sourceDir, string destinationDir, long limitBytesPerSec,
         IProgress<CopyProgress>? progress, CancellationToken ct)
     {
-        Directory.CreateDirectory(destinationDir);
-        return await ThrottledCopier.CopyDirectoryAsync(sourceDir, destinationDir, limitBytesPerSec, progress, ct)
-            .ConfigureAwait(false);
+        // В ротацию попадают только полностью перенесённые каталоги.
+        var partial = destinationDir + ".partial-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            var bytes = await ThrottledCopier.CopyDirectoryAsync(sourceDir, partial, limitBytesPerSec, progress, ct)
+                .ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            Directory.Move(partial, destinationDir);
+            return bytes;
+        }
+        catch
+        {
+            BackupEngine.TryDeleteFolder(partial);
+            throw;
+        }
     }
 
     /// <summary>Удаляет старые копии в сетевой папке (та же логика, что и локально).</summary>
-    public static int Rotate(string remoteVmFolder, int keep)
-    {
-        if (!Directory.Exists(remoteVmFolder)) return 0;
-        keep = Math.Max(1, keep);
-
-        var dirs = Directory.GetDirectories(remoteVmFolder)
-            .Select(d => new { Path = d, Name = Path.GetFileName(d) })
-            .Where(x => x.Name.Length >= 19 &&
-                        DateTime.TryParseExact(x.Name[..19], "yyyy-MM-dd_HH-mm-ss", null,
-                            System.Globalization.DateTimeStyles.None, out _))
-            .OrderByDescending(x => x.Name, StringComparer.Ordinal)
-            .ToList();
-
-        var removed = 0;
-        foreach (var d in dirs.Skip(keep))
-        {
-            try { Directory.Delete(d.Path, true); removed++; }
-            catch (Exception ex) { AppLog.Warn($"Не удалось удалить старую сетевую копию {d.Name}: {ex.Message}"); }
-        }
-        return removed;
-    }
+    public static int Rotate(string remoteVmFolder, int keep, string vmName) => BackupEngine.Rotate(remoteVmFolder, keep, vmName);
 
     /// <summary>Возвращает корень UNC-пути: \\server\share</summary>
     public static string UncRoot(string path)

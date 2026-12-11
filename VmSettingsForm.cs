@@ -2,525 +2,352 @@ using HvBackup.Ui;
 
 namespace HvBackup;
 
-/// <summary>
-/// Диалог индивидуальных настроек одной виртуальной машины.
-/// Открывается по значку-шестерёнке в списке машин.
-/// Всё, что здесь указано, применяется только к этой ВМ и перекрывает общие настройки.
-/// </summary>
-/// <remarks>
-/// Раскладка сделана «плоской»: одна таблица с тремя колонками (подпись, значение,
-/// пояснение) и панели с ручной расстановкой элементов. Вложенные TableLayoutPanel
-/// в WinForms раскладываются непредсказуемо (строка получает высоту 100 px по умолчанию),
-/// поэтому их здесь нет.
-/// </remarks>
+/// <summary>Правило резервного копирования одной виртуальной машины.</summary>
 public sealed class VmSettingsForm : Form
 {
-    private const int RowCheck = 26;     // строка с флажком
-    private const int RowHint = 24;      // строка с пояснением
-    private const int RowSection = 30;   // заголовок раздела
-    private const int RowField = 34;     // строка с текстовым полем
-    private const int RowSpin = 30;      // строка с числовым полем
-    private const int RowCombo = 30;     // строка с выпадающим списком
-    private const int RowPanel = 36;     // строка с панелью параметров расписания
-
-    private const int LabelWidth = 152;
-    private const int ValueWidth = 132;
-
     private readonly AppSettings _settings;
     private readonly string _vmName;
+    private readonly VmSettings _rule;
 
-    private CheckBox _chkOwn = null!;
-    private CheckBox _chkAutoBackup = null!;
-    private CheckBox _chkOwnSchedule = null!;
+    private readonly TableLayoutPanel _table = new()
+    {
+        Dock = DockStyle.Top, AutoSize = true, ColumnCount = 3, Margin = Padding.Empty
+    };
+    private readonly CheckBox _chkAutoBackup = Check("Автобэкап для этой ВМ");
+    private readonly CheckBox _chkRunOnStart = Check("Копировать при запуске программы");
+    private readonly ComboBox _cmbKind = Choice("Расписание",
+        "Без расписания", "Каждые N минут", "Ежедневно", "По дням недели");
+    private readonly NumericUpDown _numEvery = Number("Интервал в минутах", 1, 60 * 24 * 30);
+    private readonly DateTimePicker _first = TimePicker("Первый запуск");
+    private readonly DateTimePicker _second = TimePicker("Второй запуск");
+    private readonly CheckBox _chkSecond = Check("Второй запуск");
+    private readonly WeekdayPicker _days = new();
+    private readonly Label _preview = Caption("");
+    private readonly Label _timeLabel = Caption("Первый запуск");
+    private readonly Label _daysLabel = Caption("Дни недели");
+    private readonly Label _intervalLabel = Caption("Интервал, мин");
+    private FlowLayoutPanel _times = null!;
 
-    private ModernTextBox _txtPath = null!;
-    private NumericUpDown _numKeep = null!;
-    private NumericUpDown _numSpeed = null!;
-    private ComboBox _cmbMode = null!;
-    private CheckBox _chkProduction = null!;
-    private CheckBox _chkKeepLocal = null!;
-    private ModernTextBox _txtNetwork = null!;
-    private ModernTextBox _txtFtpDir = null!;
-
-    private ComboBox _cmbKind = null!;
-    private NumericUpDown _numEvery = null!;
-    private NumericUpDown _numHour = null!;
-    private NumericUpDown _numMinute = null!;
-    private WeekdayPicker _days = null!;
-    private RowStyle _daysRow = null!;
-
-    private Panel _pnlEvery = null!;
-    private Panel _pnlWhen = null!;
-    private Label _lblMissingDays = null!;
+    private readonly ComboBox _cmbMode = Choice("Режим копирования",
+        "Горячий экспорт Hyper-V", "Контрольная точка и копирование дисков", "Прямой экспорт Hyper-V");
+    private readonly CheckBox _chkProduction = Check("Использовать контрольную точку Production (VSS)");
+    private readonly ModernTextBox _txtPath = Field("Папка для копий");
+    private readonly ModernTextBox _txtExportTemp = Field("Папка временного экспорта");
+    private readonly NumericUpDown _numKeep = Number("Хранить копий", 1, 999);
+    private readonly NumericUpDown _numSpeed = Number("Скорость в МБ/с", 0, 100000);
+    private readonly CheckBox _chkNetwork = Check("Сеть (UNC)");
+    private readonly ModernTextBox _txtNetwork = Field("Сетевая папка");
+    private readonly CheckBox _chkFtp = Check("FTP / FTPS");
+    private readonly ModernTextBox _txtFtpDir = Field("Каталог на FTP-сервере");
+    private readonly CheckBox _chkKeepLocal = Check("Оставлять локальную копию после успешной отправки");
+    private readonly Label _remoteHint = Caption("");
+    private RoundedButton _browseNetwork = null!;
+    private RoundedButton _browseTemp = null!;
 
     public VmSettingsForm(AppSettings settings, string vmName)
     {
         _settings = settings;
         _vmName = vmName;
+        _rule = settings.CreateRule(vmName);
         BuildUi();
         LoadValues();
+
+        _chkAutoBackup.CheckedChanged += UpdateState;
+        _chkRunOnStart.CheckedChanged += UpdateState;
+        _cmbKind.SelectedIndexChanged += UpdateState;
+        _numEvery.ValueChanged += UpdateState;
+        _first.ValueChanged += UpdateState;
+        _second.ValueChanged += UpdateState;
+        _chkSecond.CheckedChanged += UpdateState;
+        _days.SelectionChanged += UpdateState;
+        _cmbMode.SelectedIndexChanged += UpdateState;
+        _numSpeed.ValueChanged += UpdateState;
+        _chkNetwork.CheckedChanged += UpdateState;
+        _chkFtp.CheckedChanged += UpdateState;
         UpdateState();
     }
 
     private void BuildUi()
     {
-        Text = $"Настройки ВМ: {_vmName}";
-        FormBorderStyle = FormBorderStyle.FixedDialog;
-        MaximizeBox = false;
-        MinimizeBox = false;
+        SuspendLayout();
+        Text = $"Правило резервного копирования — {_vmName}";
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(660, 680);
+        MinimizeBox = false;
+        AutoScaleDimensions = new SizeF(96, 96);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        ClientSize = new Size(720, 652);
+        MinimumSize = new Size(660, 410);
         Font = Theme.Body;
         BackColor = Theme.Window;
+        ForeColor = Theme.Text;
+        Padding = new Padding(18, 10, 18, 8);
 
-        var root = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 1,
-            RowCount = 3,
-            BackColor = Theme.Window,
-            Padding = new Padding(16, 12, 16, 10)
-        };
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));   // содержимое
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));   // подсказка
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));   // кнопки
+        var scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(0, 0, 6, 0) };
+        _table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 162));
+        _table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        _table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 92));
 
-        var scroll = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Window, AutoScroll = true, Padding = new Padding(0, 0, 6, 0) };
-        var table = NewTable();
-        table.Dock = DockStyle.Top;
-        table.AutoSize = true;
+        _chkAutoBackup.Font = Theme.BodyBold;
+        AddRow(null, Inline(_chkAutoBackup, _chkRunOnStart), 32);
+        AddRow(Caption("Расписание"), _cmbKind);
+        AddRow(_intervalLabel, _numEvery, 0);
+        _times = Inline(_first, _chkSecond, _second);
+        AddRow(_timeLabel, _times, 0);
+        AddRow(_daysLabel, _days, 0);
+        AddRow(Caption("Ближайший запуск"), _preview, 32);
 
-        // ── Включение индивидуальных настроек ──
-        _chkOwn = new CheckBox
-        {
-            Text = "Применять отдельные настройки к этой машине",
-            AutoSize = true,
-            Dock = DockStyle.Fill,
-            ForeColor = Theme.Text,
-            Font = Theme.BodyBold,
-            Margin = new Padding(0, 4, 0, 0)
-        };
-        _chkOwn.CheckedChanged += (_, _) => UpdateState();
-        AddRow(table, "", _chkOwn, null, RowCheck);
+        AddRow(null, Section("Копирование и хранение"), 32);
+        AddRow(Caption("Режим копирования"), _cmbMode);
+        AddRow(Caption(""), _chkProduction, 28);
+        AddRow(Caption("Папка для копий"), _txtPath, 36, Browse(_txtPath));
+        AddRow(Caption("Хранить копий"), Inline(_numKeep, Hint("Самые старые копии удаляются первыми.")));
+        AddRow(Caption("Скорость, МБ/с"), Inline(_numSpeed, Hint("0 — без ограничения")));
+        _browseTemp = Browse(_txtExportTemp);
+        AddRow(Caption("Временный экспорт"), _txtExportTemp, 36, _browseTemp);
+        AddRow(Caption(""), Hint("Если поле пустое, используется временная папка Windows."), 24);
 
-        AddRow(table, "", Hint("Пока флажок снят, эта ВМ использует общие настройки программы."), null, RowHint);
+        AddRow(null, Section("Дополнительные хранилища"), 32);
+        _browseNetwork = Browse(_txtNetwork);
+        AddRow(_chkNetwork, _txtNetwork, 36, _browseNetwork);
+        AddRow(_chkFtp, _txtFtpDir, 36);
+        AddRow(Caption(""), _chkKeepLocal, 30);
+        _remoteHint.Font = Theme.Small;
+        AddRow(Caption(""), _remoteHint, 28);
 
-        // ── Автобэкап ──
-        AddRow(table, "", SectionTitle("Автобэкап"), null, RowSection);
-
-        _chkAutoBackup = new CheckBox
-        {
-            Text = "Включён для этой машины (та же галочка, что в списке)",
-            AutoSize = true,
-            Dock = DockStyle.Fill,
-            ForeColor = Theme.Text,
-            Margin = new Padding(0, 4, 0, 0)
-        };
-        _chkAutoBackup.CheckedChanged += (_, _) => UpdateState();
-        AddRow(table, "", _chkAutoBackup, null, RowCheck);
-
-        _chkOwnSchedule = new CheckBox
-        {
-            Text = "Свой график копирования (иначе — общий)",
-            AutoSize = true,
-            Dock = DockStyle.Fill,
-            ForeColor = Theme.Text,
-            Margin = new Padding(0, 4, 0, 0)
-        };
-        _chkOwnSchedule.CheckedChanged += (_, _) => UpdateState();
-        AddRow(table, "", _chkOwnSchedule, null, RowCheck);
-
-        _cmbKind = new ComboBox
-        {
-            DropDownStyle = ComboBoxStyle.DropDownList,
-            Dock = DockStyle.Fill,
-            Margin = new Padding(0, 3, 0, 3),
-            BackColor = Theme.Card,
-            ForeColor = Theme.Text,
-            FlatStyle = FlatStyle.Flat
-        };
-        _cmbKind.Items.Add("каждые N минут");
-        _cmbKind.Items.Add("ежедневно в HH:mm");
-        _cmbKind.Items.Add("По дням недели");
-        _cmbKind.SelectedIndexChanged += (_, _) => UpdateState();
-        AddRow(table, "", _cmbKind, null, RowCombo);
-
-        _numEvery = new NumericUpDown { Minimum = 1, Maximum = 60 * 24 * 30, Value = 60, Size = new Size(76, 23), BackColor = Theme.Card, ForeColor = Theme.Text };
-        _numHour = new NumericUpDown { Minimum = 0, Maximum = 23, Value = 3, Size = new Size(56, 23), BackColor = Theme.Card, ForeColor = Theme.Text };
-        _numMinute = new NumericUpDown { Minimum = 0, Maximum = 59, Value = 0, Size = new Size(56, 23), BackColor = Theme.Card, ForeColor = Theme.Text };
-
-        // Панели параметров расписания: позиции заданы вручную — без вложенных таблиц.
-        _pnlEvery = new Panel { Dock = DockStyle.Top, Height = RowPanel, BackColor = Theme.Window, Margin = new Padding(0) };
-        var lblEvery = HintAt("каждые");
-        lblEvery.Location = new Point(0, 7);
-        lblEvery.Size = new Size(54, 22);
-        _numEvery.Location = new Point(58, 5);
-        var lblMinutes = HintAt("минут");
-        lblMinutes.Location = new Point(140, 7);
-        lblMinutes.Size = new Size(60, 22);
-        _pnlEvery.Controls.Add(lblEvery);
-        _pnlEvery.Controls.Add(_numEvery);
-        _pnlEvery.Controls.Add(lblMinutes);
-
-        _pnlWhen = new Panel { Dock = DockStyle.Top, Height = RowPanel, BackColor = Theme.Window, Margin = new Padding(0) };
-        _numHour.Location = new Point(0, 5);
-        _numMinute.Location = new Point(70, 5);
-        var colon = HintCenteredAt(":");
-        colon.Location = new Point(58, 7);
-        _lblMissingDays = HintAt("Выберите хотя бы один день недели.");
-        _lblMissingDays.Location = new Point(134, 7);
-        _lblMissingDays.AutoSize = true;
-        _pnlWhen.Controls.Add(_lblMissingDays);
-        _pnlWhen.Controls.Add(_numHour);
-        _pnlWhen.Controls.Add(colon);
-        _pnlWhen.Controls.Add(_numMinute);
-
-        var whenHolder = new Panel { Dock = DockStyle.Fill, Height = RowPanel, BackColor = Theme.Window, Margin = new Padding(0) };
-        whenHolder.Controls.Add(_pnlEvery);
-        whenHolder.Controls.Add(_pnlWhen);
-        AddRow(table, "", whenHolder, null, RowPanel);
-        _days = new WeekdayPicker();
-        _days.SelectionChanged += (_, _) => UpdateState();
-        AddRow(table, "Дни недели", _days, null, RowCheck);
-        _daysRow = table.RowStyles[table.RowStyles.Count - 1];
-
-        // ── Параметры копирования ──
-        AddRow(table, "", SectionTitle("Параметры копирования"), null, RowSection);
-
-        _txtPath = new ModernTextBox { Dock = DockStyle.Fill, Height = 30, Margin = new Padding(0, 2, 0, 2), Placeholder = "общая папка" };
-        AddRow(table, "Папка для копий", _txtPath, "как в общих настройках", RowField);
-
-        _numKeep = new NumericUpDown { Minimum = 0, Maximum = 999, Value = 0, Size = new Size(76, 23), BackColor = Theme.Card, ForeColor = Theme.Text };
-        AddRow(table, "Хранить копий", _numKeep, "0 — как в общих", RowSpin);
-
-        _numSpeed = new NumericUpDown { Minimum = 0, Maximum = 100000, Value = 0, Size = new Size(76, 23), BackColor = Theme.Card, ForeColor = Theme.Text };
-        AddRow(table, "Ограничение скорости", _numSpeed, "МБ/с, 0 — как в общих", RowSpin);
-
-        _cmbMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, Margin = new Padding(0, 3, 0, 3), BackColor = Theme.Card, ForeColor = Theme.Text, FlatStyle = FlatStyle.Flat };
-        _cmbMode.Items.Add("как в общих настройках");
-        _cmbMode.Items.Add("Горячий экспорт Hyper-V");
-        _cmbMode.Items.Add("Контрольная точка + своё копирование");
-        _cmbMode.Items.Add("Прямой экспорт Hyper-V");
-        AddRow(table, "Режим копирования", _cmbMode, null, RowCombo);
-
-        _chkProduction = TriState("как в общих");
-        AddRow(table, "Точка Production (VSS)", _chkProduction, null, RowCheck);
-
-        _chkKeepLocal = TriState("как в общих");
-        AddRow(table, "Хранить локальную копию", _chkKeepLocal, null, RowCheck);
-
-        _txtNetwork = new ModernTextBox { Dock = DockStyle.Fill, Height = 30, Margin = new Padding(0, 2, 0, 2), Placeholder = "общая сетевая папка" };
-        AddRow(table, "Сетевая папка", _txtNetwork, "как в общих настройках", RowField);
-
-        _txtFtpDir = new ModernTextBox { Dock = DockStyle.Fill, Height = 30, Margin = new Padding(0, 2, 0, 2), Placeholder = "общий каталог FTP" };
-        AddRow(table, "Каталог FTP", _txtFtpDir, "как в общих настройках", RowField);
-
-        scroll.Controls.Add(table);
-        root.Controls.Add(scroll);
-
-        root.Controls.Add(new Label
-        {
-            Dock = DockStyle.Fill,
-            ForeColor = Theme.TextSecondary,
-            Font = Theme.Small,
-            Text = "Учётные данные сетевой папки и FTP, режим шифрования и срок хранения журнала — общие для всех машин."
-        });
-
+        scroll.Controls.Add(_table);
         var buttons = new FlowLayoutPanel
         {
-            Dock = DockStyle.Fill,
-            FlowDirection = FlowDirection.RightToLeft,
-            BackColor = Theme.Window
+            Dock = DockStyle.Bottom, Height = 46, FlowDirection = FlowDirection.RightToLeft,
+            Padding = new Padding(0, 6, 0, 0), WrapContents = false
         };
-        var btnOk = new RoundedButton
+        var save = new RoundedButton
         {
-            Text = "Сохранить",
-            Appearance = RoundedButton.ButtonKind.Accent,
-            Pill = true,
-            Bold = true,
-            Size = new Size(124, 34),
-            Font = Theme.BodyBold
+            Text = "Сохранить", Appearance = RoundedButton.ButtonKind.Accent,
+            Pill = true, Bold = true, Size = new Size(124, 34), Font = Theme.BodyBold
         };
-        var btnCancel = new RoundedButton { Text = "Отмена", Size = new Size(104, 34) };
-        var btnReset = new RoundedButton { Text = "Вернуть общие", Glyph = "refresh", Appearance = RoundedButton.ButtonKind.Ghost, Size = new Size(158, 34) };
-        btnReset.Click += (_, _) => ResetToCommon();
-        btnOk.Click += (_, _) => ApplyValues();
-        btnCancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
-        buttons.Controls.Add(btnOk);
-        buttons.Controls.Add(btnCancel);
-        buttons.Controls.Add(btnReset);
-        root.Controls.Add(buttons);
-
-        Controls.Add(root);
-        AcceptButton = btnOk;
-        CancelButton = btnCancel;
+        var cancel = new RoundedButton { Text = "Отмена", Size = new Size(104, 34) };
+        save.Click += (_, _) => ApplyValues();
+        cancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
+        buttons.Controls.Add(save);
+        buttons.Controls.Add(cancel);
+        Controls.Add(scroll);
+        Controls.Add(buttons);
+        AcceptButton = save;
+        CancelButton = cancel;
+        ResumeLayout(true);
     }
-
-    // ─────────────────────────────── Значения ───────────────────────────────
 
     private void LoadValues()
     {
-        var v = _settings.PerVmSettings(_vmName);
-        _chkOwn.Checked = v != null;
+        _chkAutoBackup.Checked = _settings.SelectedVms.Contains(_vmName, StringComparer.OrdinalIgnoreCase);
+        _chkRunOnStart.Checked = _rule.RunOnStart == true;
+        _cmbKind.SelectedIndex = Enum.IsDefined(_rule.Schedule) ? (int)_rule.Schedule : (int)ScheduleKind.Disabled;
+        _numEvery.Value = Math.Clamp(_rule.EveryMinutes, 1, 60 * 24 * 30);
+        var first = Math.Clamp(_rule.Hour, 0, 23) * 60 + Math.Clamp(_rule.Minute, 0, 59);
+        _first.Value = DateTime.Today.AddMinutes(first);
+        _chkSecond.Checked = _rule.SecondRunMinutes is >= 0 and < 1440;
+        _second.Value = DateTime.Today.AddMinutes(_chkSecond.Checked ? _rule.SecondRunMinutes!.Value : (first + 720) % 1440);
+        _days.SelectedDays = _rule.WeeklyDays;
 
-        ScheduleSettings schedule = v is null ? _settings : v;
-
-        _txtPath.Text = v?.BackupRoot ?? "";
-        _numKeep.Value = v?.KeepCopies ?? 0;
-        _numSpeed.Value = v?.SpeedLimitMBps ?? 0;
-        _cmbMode.SelectedIndex = v?.Mode switch
+        _cmbMode.SelectedIndex = _rule.Mode switch
         {
-            CopyMode.HotExport => 1,
-            CopyMode.CheckpointThrottled => 2,
-            CopyMode.VmExport => 3,
+            CopyMode.CheckpointThrottled => 1,
+            CopyMode.VmExport => 2,
             _ => 0
         };
-        _chkProduction.CheckState = v?.UseProductionCheckpoint switch
-        {
-            true => CheckState.Checked,
-            false => CheckState.Unchecked,
-            _ => CheckState.Indeterminate
-        };
-        _chkKeepLocal.CheckState = v?.KeepLocalCopy switch
-        {
-            true => CheckState.Checked,
-            false => CheckState.Unchecked,
-            _ => CheckState.Indeterminate
-        };
-        _txtNetwork.Text = v?.NetworkPath ?? "";
-        _txtFtpDir.Text = v?.FtpRemoteDir ?? "";
+        _chkProduction.Checked = _rule.UseProductionCheckpoint == true;
+        _txtPath.Text = _rule.BackupRoot;
+        _txtExportTemp.Text = _rule.ExportTempRoot ?? "";
+        _numKeep.Value = Math.Clamp(_rule.KeepCopies ?? 3, 1, 999);
+        _numSpeed.Value = Math.Clamp(_rule.SpeedLimitMBps ?? 0, 0, 100000);
+        _chkNetwork.Checked = _rule.NetworkEnabled == true;
+        _txtNetwork.Text = _rule.NetworkPath;
+        _chkFtp.Checked = _rule.FtpEnabled == true;
+        _txtFtpDir.Text = _rule.FtpRemoteDir;
+        _chkKeepLocal.Checked = _rule.KeepLocalCopy == true;
+    }
 
-        _chkAutoBackup.Checked = _settings.SelectedVms.Contains(_vmName, StringComparer.OrdinalIgnoreCase);
+    private void UpdateState(object? sender = null, EventArgs? e = null)
+    {
+        _rule.Schedule = (ScheduleKind)_cmbKind.SelectedIndex;
+        _rule.EveryMinutes = (int)_numEvery.Value;
+        _rule.Hour = _first.Value.Hour;
+        _rule.Minute = _first.Value.Minute;
+        var timed = _rule.Schedule is ScheduleKind.Daily or ScheduleKind.Weekly;
+        var weekly = _rule.Schedule == ScheduleKind.Weekly;
+        _rule.SecondRunMinutes = timed && _chkSecond.Checked ? _second.Value.Hour * 60 + _second.Value.Minute : null;
+        var days = _days.SelectedDays;
+        if (days.Count > 0) _rule.WeeklyDays = days;
 
-        _chkOwnSchedule.Checked = v?.UseOwnSchedule ?? false;
-        _cmbKind.SelectedIndex = schedule.Schedule switch
-        {
-            ScheduleKind.EveryMinutes => 0,
-            ScheduleKind.Weekly => 2,
-            _ => 1
-        };
-        _numEvery.Value = Math.Clamp(schedule.EveryMinutes, 1, 60 * 24 * 30);
-        _numHour.Value = Math.Clamp(schedule.Hour, 0, 23);
-        _numMinute.Value = Math.Clamp(schedule.Minute, 0, 59);
-        _days.SelectedDays = schedule.WeeklyDays;
+        _intervalLabel.Visible = _numEvery.Visible = _rule.Schedule == ScheduleKind.EveryMinutes;
+        _timeLabel.Visible = _times.Visible = timed;
+        _daysLabel.Visible = _days.Visible = weekly;
+        _second.Enabled = _chkSecond.Checked;
+        _chkRunOnStart.Enabled = _chkAutoBackup.Checked;
+        _chkProduction.Enabled = _cmbMode.SelectedIndex == 1;
+        _txtExportTemp.Enabled = _browseTemp.Enabled = _cmbMode.SelectedIndex == 0 && _numSpeed.Value > 0;
+        _txtNetwork.Enabled = _browseNetwork.Enabled = _chkNetwork.Checked;
+        _txtFtpDir.Enabled = _chkFtp.Checked;
+        _chkKeepLocal.Enabled = _chkNetwork.Checked || _chkFtp.Checked;
+        var missingHost = _chkFtp.Checked && string.IsNullOrWhiteSpace(_settings.FtpHost);
+        _remoteHint.ForeColor = missingHost ? Theme.Danger : Theme.TextSecondary;
+        _remoteHint.Text = missingHost
+            ? "Укажите FTP-сервер в настройках программы на вкладке «FTP / FTPS»."
+            : "Сервер FTP и учётные данные задаются в настройках программы.";
+
+        var error = weekly && days.Count == 0 ? "Выберите хотя бы один день недели."
+            : _rule.SecondRunMinutes == _rule.Hour * 60 + _rule.Minute ? "Укажите разное время для двух запусков."
+            : null;
+        if (AcceptButton is Control save) save.Enabled = error == null;
+        _preview.ForeColor = error != null ? Theme.Danger : _chkAutoBackup.Checked ? Theme.Accent : Theme.TextSecondary;
+        _preview.Text = error ?? Preview();
+    }
+
+    private string Preview()
+    {
+        if (!_chkAutoBackup.Checked) return "Автобэкап выключен";
+        if (_rule.Schedule == ScheduleKind.Disabled)
+            return _chkRunOnStart.Checked ? "При запуске программы" : "Запусков нет. Выберите расписание или запуск при старте.";
+        var next = BackupScheduler.NextScheduledTime(DateTime.Now, _rule);
+        return next is DateTime start ? $"{start:dd.MM.yyyy} в {start:HH:mm}" : "Нет запланированных запусков";
     }
 
     private void ApplyValues()
     {
+        UpdateState();
         if (AcceptButton is Control { Enabled: false }) return;
-        // Автобэкап: галочка в списке и переключатель в диалоге — одно и то же.
-        var inSchedule = _settings.SelectedVms.Contains(_vmName, StringComparer.OrdinalIgnoreCase);
-        if (_chkAutoBackup.Checked && !inSchedule) _settings.SelectedVms.Add(_vmName);
-        if (!_chkAutoBackup.Checked && inSchedule) _settings.SelectedVms.Remove(_vmName);
-
-        if (!_chkOwn.Checked)
+        if (string.IsNullOrWhiteSpace(_txtPath.Text))
         {
-            _settings.SetPerVm(_vmName, null);
+            MessageBox.Show(this, "Выберите папку для резервных копий.", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            _txtPath.Focus();
+            return;
         }
-        else
+        if (_chkNetwork.Checked && NetworkShare.UncRoot(_txtNetwork.Text).Length == 0)
         {
-            var v = _settings.PerVmSettings(_vmName) ?? new VmSettings();
-            v.BackupRoot = _txtPath.Text.Trim();
-            v.KeepCopies = _numKeep.Value > 0 ? (int)_numKeep.Value : null;
-            v.SpeedLimitMBps = _numSpeed.Value > 0 ? (int)_numSpeed.Value : null;
-            v.Mode = _cmbMode.SelectedIndex switch
-            {
-                1 => CopyMode.HotExport,
-                2 => CopyMode.CheckpointThrottled,
-                3 => CopyMode.VmExport,
-                _ => null
-            };
-            v.UseProductionCheckpoint = _chkProduction.CheckState switch
-            {
-                CheckState.Checked => true,
-                CheckState.Unchecked => false,
-                _ => null
-            };
-            v.KeepLocalCopy = _chkKeepLocal.CheckState switch
-            {
-                CheckState.Checked => true,
-                CheckState.Unchecked => false,
-                _ => null
-            };
-            v.NetworkPath = _txtNetwork.Text.Trim();
-            v.FtpRemoteDir = _txtFtpDir.Text.Trim();
-
-            v.UseOwnSchedule = _chkOwnSchedule.Checked;
-            v.Schedule = _cmbKind.SelectedIndex switch
-            {
-                0 => ScheduleKind.EveryMinutes,
-                2 => ScheduleKind.Weekly,
-                _ => ScheduleKind.Daily
-            };
-            v.EveryMinutes = (int)_numEvery.Value;
-            v.Hour = (int)_numHour.Value;
-            v.Minute = (int)_numMinute.Value;
-            if (_days.SelectedDays.Count > 0) v.WeeklyDays = _days.SelectedDays;
-
-            _settings.SetPerVm(_vmName, v);
+            MessageBox.Show(this, @"Укажите сетевой путь вида \\сервер\папка.", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            _txtNetwork.Focus();
+            return;
         }
 
-        SettingsStore.Save(_settings);
+        _rule.UseOwnSchedule = true;
+        _rule.RunOnStart = _chkRunOnStart.Checked;
+        _rule.Mode = _cmbMode.SelectedIndex switch
+        {
+            1 => CopyMode.CheckpointThrottled,
+            2 => CopyMode.VmExport,
+            _ => CopyMode.HotExport
+        };
+        _rule.UseProductionCheckpoint = _chkProduction.Checked;
+        _rule.BackupRoot = _txtPath.Text.Trim();
+        _rule.ExportTempRoot = _txtExportTemp.Text.Trim();
+        _rule.KeepCopies = (int)_numKeep.Value;
+        _rule.SpeedLimitMBps = (int)_numSpeed.Value;
+        _rule.NetworkEnabled = _chkNetwork.Checked;
+        _rule.NetworkPath = _txtNetwork.Text.Trim();
+        _rule.FtpEnabled = _chkFtp.Checked;
+        _rule.FtpRemoteDir = _txtFtpDir.Text.Trim();
+        _rule.KeepLocalCopy = _chkKeepLocal.Checked;
+
+        // Пока диалог открыт, планировщик мог выполнить очередную копию.
+        _rule.LastRunUtc = _settings.PerVmSettings(_vmName)?.LastRunUtc;
+        _settings.SetPerVm(_vmName, _rule);
+        _settings.SetAutoBackup(_vmName, _chkAutoBackup.Checked);
         DialogResult = DialogResult.OK;
         Close();
     }
 
-    private void ResetToCommon()
+    // Строки с высотой 0 занимают место только при видимых полях расписания.
+    private void AddRow(Control? label, Control field, int height = 34, Control? browse = null)
     {
-        _chkOwn.Checked = false;
-        _txtPath.Text = "";
-        _numKeep.Value = 0;
-        _numSpeed.Value = 0;
-        _cmbMode.SelectedIndex = 0;
-        _chkProduction.CheckState = CheckState.Indeterminate;
-        _chkKeepLocal.CheckState = CheckState.Indeterminate;
-        _txtNetwork.Text = "";
-        _txtFtpDir.Text = "";
-        _chkOwnSchedule.Checked = false;
-        UpdateState();
+        var row = _table.RowCount++;
+        _table.RowStyles.Add(height == 0 ? new RowStyle(SizeType.AutoSize) : new RowStyle(SizeType.Absolute, height));
+        if (label != null) _table.Controls.Add(label, 0, row);
+        var column = label == null ? 0 : 1;
+        _table.Controls.Add(field, column, row);
+        _table.SetColumnSpan(field, (browse == null ? 3 : 2) - column);
+        if (browse != null) _table.Controls.Add(browse, 2, row);
     }
 
-    // ─────────────────────────────── Состояние ───────────────────────────────
-
-    private void UpdateState()
+    private RoundedButton Browse(ModernTextBox field)
     {
-        var own = _chkOwn.Checked;
-        foreach (var c in new Control[] { _txtPath, _numKeep, _numSpeed, _cmbMode, _chkProduction, _chkKeepLocal, _txtNetwork, _txtFtpDir })
-            c.Enabled = own;
-
-        _chkOwnSchedule.Enabled = own && _chkAutoBackup.Checked;
-        var sched = _chkOwnSchedule.Enabled && _chkOwnSchedule.Checked;
-        _cmbKind.Enabled = sched;
-
-        // Видимостью не управляем: у скрытого родителя Visible не работает надёжно.
-        // Вместо этого лишние строки получают нулевую высоту.
-        var kind = _cmbKind.SelectedIndex;
-        _pnlEvery.Height = kind == 0 ? RowPanel : 0;
-        _pnlWhen.Height = kind == 0 ? 0 : RowPanel;
-        _pnlEvery.Enabled = sched;
-        _pnlWhen.Enabled = sched;
-
-        var weekly = kind == 2;
-        _daysRow.Height = weekly ? RowCheck : 0;
-        _days.Visible = weekly;
-        _days.Enabled = sched;
-        var missingDays = sched && weekly && _days.SelectedDays.Count == 0;
-        _lblMissingDays.Visible = missingDays;
-        if (AcceptButton is Control save) save.Enabled = !missingDays;
-    }
-
-    // ─────────────────────────────── Вспомогательное ───────────────────────────────
-
-    private static TableLayoutPanel NewTable()
-    {
-        var table = new TableLayoutPanel
+        var button = new RoundedButton
         {
-            ColumnCount = 3,
-            AutoSize = false,
-            BackColor = Theme.Window
+            Text = "Обзор…", Dock = DockStyle.Fill, Margin = new Padding(8, 3, 0, 3),
+            AccessibleName = "Выбрать папку — " + field.AccessibleName
         };
-        table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, LabelWidth));
-        table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, ValueWidth));
-        table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        return table;
+        button.Click += (_, _) =>
+        {
+            using var dialog = new FolderBrowserDialog
+            {
+                Description = field.AccessibleName ?? "Выберите папку", SelectedPath = field.Text.Trim(),
+                UseDescriptionForTitle = true, ShowNewFolderButton = true
+            };
+            if (dialog.ShowDialog(this) == DialogResult.OK) field.Text = dialog.SelectedPath;
+        };
+        return button;
     }
 
-    /// <summary>Добавляет строку: подпись | значение | пояснение.</summary>
-    private static void AddRow(TableLayoutPanel table, string label, Control control, string? hint, int height)
+    private static Label Caption(string text) => new()
     {
-        var r = table.RowStyles.Count;
-        table.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
+        Text = text, AutoSize = true, Anchor = AnchorStyles.Left,
+        Margin = new Padding(0, 4, 0, 4), ForeColor = Theme.Text
+    };
 
-        if (!string.IsNullOrEmpty(label))
-            table.Controls.Add(new Label
-            {
-                Text = label,
-                Dock = DockStyle.Fill,
-                TextAlign = ContentAlignment.MiddleLeft,
-                ForeColor = Theme.Text,
-                AutoSize = false,
-                Margin = new Padding(0)
-            }, 0, r);
+    private static Label Section(string text) => new()
+    {
+        Text = text, AutoSize = true, Anchor = AnchorStyles.Left,
+        Font = Theme.BodyBold, ForeColor = Theme.Text, Margin = new Padding(0, 6, 0, 0)
+    };
 
-        table.Controls.Add(control, 1, r);
-
-        if (!string.IsNullOrEmpty(hint))
-        {
-            table.Controls.Add(new Label
-            {
-                Text = hint,
-                Dock = DockStyle.Fill,
-                TextAlign = ContentAlignment.MiddleLeft,
-                ForeColor = Theme.TextSecondary,
-                Font = Theme.Small,
-                AutoSize = false,
-                Margin = new Padding(6, 0, 0, 0)
-            }, 2, r);
-        }
-        else
-        {
-            table.SetColumnSpan(control, 2);
-        }
-    }
-
-    /// <summary>Пояснение внутри ячейки таблицы.</summary>
     private static Label Hint(string text) => new()
     {
-        Text = text,
-        Dock = DockStyle.Fill,
-        AutoSize = false,
-        Height = 24,
-        TextAlign = ContentAlignment.MiddleLeft,
-        ForeColor = Theme.TextSecondary,
-        Font = Theme.Small,
-        Margin = new Padding(0)
+        Text = text, AutoSize = true, Anchor = AnchorStyles.Left,
+        Font = Theme.Small, ForeColor = Theme.TextSecondary, Margin = Padding.Empty
     };
 
-    /// <summary>Пояснение с ручной расстановкой (внутри панели).</summary>
-    private static Label HintAt(string text) => new()
+    private static FlowLayoutPanel Inline(params Control[] fields)
     {
-        Text = text,
-        Dock = DockStyle.None,
-        AutoSize = false,
-        Size = new Size(120, 22),
-        TextAlign = ContentAlignment.MiddleLeft,
-        ForeColor = Theme.TextSecondary,
-        Font = Theme.Small,
-        Margin = new Padding(0)
+        var panel = new FlowLayoutPanel
+        {
+            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Anchor = AnchorStyles.Left, WrapContents = false, Margin = Padding.Empty
+        };
+        panel.Controls.AddRange(fields);
+        return panel;
+    }
+
+    private static CheckBox Check(string text) => new()
+    {
+        Text = text, AutoSize = true, Anchor = AnchorStyles.Left,
+        Margin = new Padding(0, 4, 18, 4), ForeColor = Theme.Text
     };
 
-    private static Label HintCenteredAt(string text) => new()
+    private static ModernTextBox Field(string name) => new()
     {
-        Text = text,
-        Dock = DockStyle.None,
-        AutoSize = false,
-        Size = new Size(10, 22),
-        TextAlign = ContentAlignment.MiddleCenter,
-        ForeColor = Theme.TextSecondary,
-        Margin = new Padding(0)
+        AccessibleName = name, Dock = DockStyle.Fill, Margin = new Padding(0, 3, 0, 3)
     };
 
-    private static Label SectionTitle(string text) => new()
+    private static ComboBox Choice(string name, params string[] items)
     {
-        Text = text,
-        Dock = DockStyle.Fill,
-        AutoSize = false,
-        Height = 26,
-        TextAlign = ContentAlignment.MiddleLeft,
-        ForeColor = Theme.TextSecondary,
-        Font = Theme.BodyBold,
-        Margin = new Padding(0)
+        var box = new ComboBox
+        {
+            AccessibleName = name, DropDownStyle = ComboBoxStyle.DropDownList,
+            Anchor = AnchorStyles.Left | AnchorStyles.Right,
+            Margin = Padding.Empty, BackColor = Theme.Card, ForeColor = Theme.Text, FlatStyle = FlatStyle.Flat
+        };
+        box.Items.AddRange(items);
+        return box;
+    }
+
+    private static NumericUpDown Number(string name, int min, int max) => new()
+    {
+        AccessibleName = name, Minimum = min, Maximum = max, Width = 95, Anchor = AnchorStyles.Left,
+        BackColor = Theme.Card, ForeColor = Theme.Text, Margin = new Padding(0, 5, 14, 5)
     };
 
-    private static CheckBox TriState(string hint) => new()
+    private static DateTimePicker TimePicker(string name) => new()
     {
-        Text = hint,
-        Dock = DockStyle.Fill,
-        AutoSize = true,
-        ThreeState = true,
-        CheckState = CheckState.Indeterminate,
-        ForeColor = Theme.TextSecondary,
-        Margin = new Padding(0, 6, 0, 0)
+        AccessibleName = name, Format = DateTimePickerFormat.Custom, CustomFormat = "HH:mm",
+        ShowUpDown = true, Width = 95, Anchor = AnchorStyles.Left, Margin = new Padding(0, 5, 20, 5)
     };
 }
