@@ -291,59 +291,48 @@ if ($start -eq 'true') {
 $__hv = @{ name = [string]$vm.Name; id = $vm.Id.ToString(); state = [string]$vm.State }
 """;
 
-    /// <summary>
-    /// Запуск готового restore.ps1 из копии режима «контрольная точка».
-    /// Скрипты, созданные программой до 1.13, не знают параметра -VmName:
-    /// для них имя задаётся переименованием созданной машины.
-    /// </summary>
+    /// <summary>Восстановление контрольной точки из проверенных метаданных. Сценарии из копии не исполняются.</summary>
     public const string RunRestoreScript = """
-$script = '__SCRIPT__'
-$dest = '__DEST__'
-$start = '__START__'
-$newName = '__NAME__'
-if (-not (Test-Path -LiteralPath $script)) { throw ("Не найден скрипт восстановления: " + $script) }
-if (-not (Test-Path -LiteralPath $dest)) { New-Item -ItemType Directory -Path $dest -Force | Out-Null }
-
-# Имя, под которым скрипт создаёт машину: берём из vm-info.json рядом со скриптом.
-$origName = ''
-$info = Join-Path (Split-Path -Parent $script) 'vm-info.json'
-if (Test-Path -LiteralPath $info) {
-    try { $origName = [string]((Get-Content -LiteralPath $info -Raw | ConvertFrom-Json).vmName) } catch { $origName = '' }
+$ErrorActionPreference = 'Stop'
+$dest = $plan.destination
+$vmName = $plan.vmName
+$before = @(Get-VM -ErrorAction Stop | ForEach-Object { $_ })
+if (@($before | Where-Object Name -eq $vmName).Count) { throw "Виртуальная машина уже существует." }
+if ([IO.Directory]::Exists($dest) -and [IO.Directory]::GetFileSystemEntries($dest).Length) {
+    throw "Нужна пустая папка восстановления."
 }
-
-# Умеет ли скрипт принять имя при восстановлении?
-$supportsName = $false
-try { $supportsName = (Get-Command -Name $script -ErrorAction Stop).Parameters.ContainsKey('VmName') } catch { $supportsName = $false }
-
-$wanted = ''
-if ($supportsName) {
-    $wanted = $newName
-} elseif ($origName) {
-    $wanted = $origName
+$dst = Join-Path $dest 'Disks'
+[IO.Directory]::CreateDirectory($dst) | Out-Null
+foreach ($d in $plan.disks) {
+    [IO.File]::Copy((Join-Path $plan.source $d.File), (Join-Path $dst $d.File), $false)
 }
-if ($wanted -and (Get-VM -Name $wanted -ErrorAction SilentlyContinue)) {
-    throw ("Виртуальная машина «" + $wanted + "» уже существует — выберите другое имя или удалите прежнюю машину.")
-}
-
-$before = @(Get-VM | ForEach-Object { [string]$_.Id })
-if ($supportsName) {
-    if ($start -eq 'true') { & $script -Destination $dest -VmName $newName -Start | Out-Null }
-    else { & $script -Destination $dest -VmName $newName | Out-Null }
-} else {
-    if ($start -eq 'true') { & $script -Destination $dest -Start | Out-Null }
-    else { & $script -Destination $dest | Out-Null }
-}
-
-$vm = @(Get-VM | Where-Object { $before -notcontains [string]$_.Id }) | Select-Object -First 1
-if (-not $vm) { throw ("Скрипт отработал, но новая виртуальная машина не найдена. Папка: " + $dest) }
-if ($newName -and $vm.Name -ne $newName) {
-    try {
-        Rename-VM -VM $vm -NewName $newName -ErrorAction Stop | Out-Null
-        $vm = Get-VM -Id $vm.Id
-    } catch {
-        Write-Warning ("Не удалось переименовать машину в «" + $newName + "»: " + $_.Exception.Message)
+foreach ($d in $plan.disks) {
+    if ($d.ParentFile) {
+        Set-VHD -Path (Join-Path $dst $d.File) -ParentPath (Join-Path $dst $d.ParentFile) -ErrorAction Stop
     }
 }
+$tops = @($plan.disks | Where-Object IsTop)
+foreach ($d in $tops) {
+    if ((Test-VHD -Path (Join-Path $dst $d.File)) -ne $true) { throw "Повреждена цепочка дисков." }
+}
+$params = @{
+    Name = $vmName
+    Generation = [int]$plan.Generation
+    MemoryStartupBytes = [long]$plan.MemoryStartupBytes
+    VHDPath = Join-Path $dst $plan.TopDiskFile
+    Path = $dest
+}
+if ($plan.SwitchName) { $params.SwitchName = $plan.SwitchName }
+$vm = New-VM @params -ErrorAction Stop
+if (!$vm -or @($before.Id) -contains $vm.Id) { throw "Не подтверждено создание новой ВМ." }
+Set-VMProcessor -VM $vm -Count $plan.ProcessorCount | Out-Null
+if ($plan.MacAddress) { Set-VMNetworkAdapter -VM $vm -StaticMacAddress $plan.MacAddress | Out-Null }
+foreach ($d in $tops) {
+    if ($d.File -eq $plan.TopDiskFile) { continue }
+    Add-VMHardDiskDrive -VM $vm -ControllerType $d.ControllerType -ControllerNumber $d.ControllerNumber -ControllerLocation $d.ControllerLocation -Path (Join-Path $dst $d.File) | Out-Null
+}
+if (@(Get-VMHardDiskDrive -VM $vm).Count -ne $tops.Count) { throw "Не все диски подключены." }
+if ($plan.start) { Start-VM -VM $vm | Out-Null }
 $__hv = @{ name = [string]$vm.Name; id = $vm.Id.ToString(); state = [string]$vm.State }
 """;
 }
@@ -473,15 +462,10 @@ public static class HyperV
         return (true, data.Name ?? "", data.Id ?? "", "");
     }
 
-    /// <summary>Запуск restore.ps1 из копии режима «контрольная точка».</summary>
-    public static (bool Ok, string VmName, string VmId, string Error) RunRestoreScript(
-        string scriptPath, string destination, string newName, bool start)
+    internal static (bool Ok, string VmName, string VmId, string Error) RestoreCheckpoint(
+        string folder, string destination, string newName, bool start)
     {
-        var body = PsScripts.RunRestoreScript
-            .Replace("__SCRIPT__", Q(scriptPath))
-            .Replace("__DEST__", Q(destination))
-            .Replace("__NAME__", Q(newName ?? ""))
-            .Replace("__START__", start ? "true" : "false");
+        var body = RecoveryChecks.CheckpointScript(folder, destination, newName, start);
         var (ok, data, err) = Ps.RunJson<ImportedVm>(body, 7200);
         if (!ok || data == null) return (false, "", "", err);
         return (true, data.Name ?? "", data.Id ?? "", "");

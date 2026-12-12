@@ -62,7 +62,8 @@ public static class NetworkShare
         try
         {
             var root = UncRoot(uncPath);
-            if (!string.IsNullOrEmpty(root)) WNetCancelConnection2(root, RESOURCE_CONNECT, true);
+            // Не обрываем открытые файлы других операций при проверке каталога.
+            if (!string.IsNullOrEmpty(root)) WNetCancelConnection2(root, 0, false);
         }
         catch { /* не критично */ }
     }
@@ -78,6 +79,12 @@ public static class NetworkShare
             var bytes = await ThrottledCopier.CopyDirectoryAsync(sourceDir, partial, limitBytesPerSec, progress, ct)
                 .ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
+            if (File.Exists(Path.Combine(sourceDir, CopySafety.ManifestFile)))
+            {
+                if (DestinationStore.Digest(sourceDir) != DestinationStore.Digest(partial))
+                    throw new InvalidDataException("Список SHA-256 на NAS отличается от исходного.");
+                await CopySafety.VerifyManifestAsync(partial, ct).ConfigureAwait(false);
+            }
             Directory.Move(partial, destinationDir);
             return bytes;
         }

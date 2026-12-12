@@ -23,6 +23,10 @@ public sealed class VmSettingsForm : Form
     private readonly CheckBox _chkSecond = Check("Второй запуск");
     private readonly WeekdayPicker _days = new();
     private readonly Label _preview = Caption("");
+    private readonly Label _overlap = Caption("");
+    private readonly Label _retention = Hint("");
+    internal Func<string, int>? EstimateMinutes { get; set; }
+    internal void RefreshForecast() => UpdateState();
     private readonly Label _timeLabel = Caption("Первый запуск");
     private readonly Label _daysLabel = Caption("Дни недели");
     private readonly Label _intervalLabel = Caption("Интервал, мин");
@@ -62,6 +66,7 @@ public sealed class VmSettingsForm : Form
         _days.SelectionChanged += UpdateState;
         _cmbMode.SelectedIndexChanged += UpdateState;
         _numSpeed.ValueChanged += UpdateState;
+        _numKeep.ValueChanged += UpdateState;
         _chkNetwork.CheckedChanged += UpdateState;
         _chkFtp.CheckedChanged += UpdateState;
         UpdateState();
@@ -94,13 +99,17 @@ public sealed class VmSettingsForm : Form
         _times = Inline(_first, _chkSecond, _second);
         AddRow(_timeLabel, _times, 0);
         AddRow(_daysLabel, _days, 0);
-        AddRow(Caption("Ближайший запуск"), _preview, 32);
+        AddRow(Caption("Ближайший запуск"), _preview, 30);
+        _overlap.Font = Theme.Small;
+        _overlap.ForeColor = Theme.Danger;
+        _overlap.MaximumSize = new Size(640, 0);
+        AddRow(null, _overlap, 0);
 
         AddRow(null, Section("Копирование и хранение"), 32);
         AddRow(Caption("Режим копирования"), _cmbMode);
         AddRow(Caption(""), _chkProduction, 28);
         AddRow(Caption("Папка для копий"), _txtPath, 36, Browse(_txtPath));
-        AddRow(Caption("Хранить копий"), Inline(_numKeep, Hint("Самые старые копии удаляются первыми.")));
+        AddRow(Caption("Хранить копий"), Inline(_numKeep, _retention));
         AddRow(Caption("Скорость, МБ/с"), Inline(_numSpeed, Hint("0 — без ограничения")));
         _browseTemp = Browse(_txtExportTemp);
         AddRow(Caption("Временный экспорт"), _txtExportTemp, 36, _browseTemp);
@@ -201,6 +210,35 @@ public sealed class VmSettingsForm : Form
         if (AcceptButton is Control save) save.Enabled = error == null;
         _preview.ForeColor = error != null ? Theme.Danger : _chkAutoBackup.Checked ? Theme.Accent : Theme.TextSecondary;
         _preview.Text = error ?? Preview();
+        var copiesPerWeek = _rule.Schedule switch
+        {
+            ScheduleKind.Weekly => days.Count * _rule.RunTimes().Length,
+            ScheduleKind.Daily => 7 * _rule.RunTimes().Length,
+            ScheduleKind.EveryMinutes => 10080d / _rule.EveryMinutes,
+            _ => 0d
+        };
+        _retention.Text = copiesPerWeek > 0 && _chkAutoBackup.Checked
+            ? $"≈ {7 * (double)_numKeep.Value / copiesPerWeek:0.#} сут. при успешных запусках по графику"
+            : "Самые старые копии удаляются первыми.";
+        _overlap.Text = error == null && _chkAutoBackup.Checked && timed ? ForecastConflict() : "";
+        _overlap.Visible = _overlap.Text.Length > 0;
+    }
+
+    private string ForecastConflict()
+    {
+        int Duration(string vm) => EstimateMinutes?.Invoke(vm) ?? 30;
+        var now = DateTime.Now;
+        foreach (var day in Enumerable.Range(0, 8).Select(i => now.Date.AddDays(i)))
+        foreach (var start in WorkspacePlan.Starts(_rule, day).Where(t => t > now))
+        foreach (var other in _settings.SelectedVms)
+        {
+            if (other.Equals(_vmName, StringComparison.OrdinalIgnoreCase) || _settings.PerVmSettings(other) is not { } rule) continue;
+            var left = start.AddMinutes(-Duration(other));
+            var candidate = BackupScheduler.NextScheduledTime(left, rule);
+            if (candidate is DateTime at && at < start.AddMinutes(Duration(_vmName)))
+                return $"Возможна очередь {start:dd.MM в HH:mm}. ВМ «{other}» ориентировочно занята до {at.AddMinutes(Duration(other)):dd.MM HH:mm}.";
+        }
+        return "";
     }
 
     private string Preview()

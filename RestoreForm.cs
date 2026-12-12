@@ -1,237 +1,232 @@
-using System.Drawing.Drawing2D;
 using HvBackup.Ui;
 
 namespace HvBackup;
 
-/// <summary>
-/// Диалог восстановления виртуальной машины из найденной копии.
-/// <para>
-/// Раскладка «плоская»: одна таблица с колонками (подпись, значение, пояснение)
-/// и панели с ручной расстановкой элементов. Вложенных TableLayoutPanel нет —
-/// в WinForms они раскладываются непредсказуемо.
-/// </para>
-/// </summary>
+public enum RecoveryMode { Restore, Verify, Manage }
+
+/// <summary>Выбор точки возврата. Команды очистки создаются только в режиме управления.</summary>
 public sealed class RestoreForm : Form
 {
     private const int LabelWidth = 168;
     private const int ValueWidth = 330;
-
-    /// <summary>Колонка с маленьким красным ведром — удалить конкретную копию.</summary>
-    private const int ColTrash = 4;
-
     private readonly AppSettings _settings;
+    private readonly RecoveryMode _mode;
     private readonly List<BackupCopyInfo> _copies = new();
-
-    private IconListView _lv = null!;
-    private Bitmap _imgTrash = null!;
-    private Label _lblDetails = null!;
-    private Label _lblPhase = null!;
-    private Label _lblStatus = null!;
-    private Label _lblHintDest = null!;
-
-    private ModernTextBox _txtName = null!;
-    private ModernTextBox _txtDest = null!;
-
-    private CheckBox _chkNewId = null!;
-    private CheckBox _chkStart = null!;
-
+    private readonly HashSet<string> _filter = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _connected = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<RecoveryCheck, Label> _checks = new();
+    private readonly ToolTip _tips = new();
+    private readonly ComboBox _source = new() { DropDownStyle = ComboBoxStyle.DropDownList };
+    private readonly CheckBox _expiry = new() { Text = "До", AutoSize = true };
+    private readonly DateTimePicker _until = new()
+    {
+        Format = DateTimePickerFormat.Custom, CustomFormat = "dd.MM.yyyy HH:mm", Width = 154,
+        Value = DateTime.Now.AddDays(30), Enabled = false
+    };
+    private readonly List<RoundedButton> _requiresSelection = [];
+    private readonly List<RoundedButton> _sourceActions = [];
+    private readonly IconListView _lv = new();
+    private Label _lblDetails = null!, _lblPhase = null!, _lblStatus = null!, _lblHintDest = null!;
+    private ModernTextBox _txtName = null!, _txtDest = null!;
+    private CheckBox _chkNewId = null!, _chkStart = null!;
     private RoundedProgressBar _pb = null!;
-    private RoundedButton _btnRestore = null!;
-    private RoundedButton _btnClose = null!;
-    private RoundedButton _btnRefresh = null!;
-    private RoundedButton _btnDeleteAll = null!;
-
-    /// <summary>Подсказки к значкам без подписи.</summary>
-    private ToolTip _tips = null!;
-
-    /// <summary>Целевые папки подставляются автоматически — их можно поменять вручную.</summary>
+    private Panel _options = null!;
+    private RoundedButton _close = null!;
     private bool _destAuto = true;
-
-    private bool _busy;
-    private bool _closed;
+    private bool _busy, _closed, _canCancel;
     private CancellationTokenSource? _cts;
-
-    /// <summary>Имя, подставленное в поле при выборе копии (чтобы не затирать правку пользователя).</summary>
     private string _lastSuggestedName = "";
 
-    /// <summary>Машины, выбранные в главном окне: для них показываем копии сразу.</summary>
-    private readonly HashSet<string> _filter = new(StringComparer.OrdinalIgnoreCase);
+    private sealed record Source(string Text, string Path = "", bool Nas = false)
+    {
+        public override string ToString() => Text;
+    }
 
-    /// <summary>Заголовок списка копий — зависит от того, выбрана ли машина.</summary>
-    private Label _lblListTitle = null!;
-
-    public RestoreForm(AppSettings settings, IReadOnlyList<string>? vmNames = null)
+    public RestoreForm(AppSettings settings, IReadOnlyList<string>? vmNames = null, RecoveryMode mode = RecoveryMode.Restore)
     {
         _settings = settings;
-
+        _mode = mode;
         if (vmNames != null)
             foreach (var n in vmNames)
                 if (!string.IsNullOrWhiteSpace(n)) _filter.Add(n.Trim());
 
-        BuildUi();
-        ReloadCopies();
-    }
-
-    // ─────────────────────────────── Интерфейс ───────────────────────────────
-
-    private void BuildUi()
-    {
-        Text = "Восстановление виртуальной машины";
-        MinimumSize = new Size(880, 620);
-        ClientSize = new Size(940, 700);
+        Text = mode switch
+        {
+            RecoveryMode.Manage => "Управление хранилищем",
+            RecoveryMode.Verify => "Проверка копий",
+            _ => "Восстановление из копии"
+        };
         StartPosition = FormStartPosition.CenterParent;
-        BackColor = Theme.Window;
         Font = Theme.Body;
+        ForeColor = Theme.Text;
+        BackColor = Theme.Window;
+        ClientSize = new Size(1000, mode == RecoveryMode.Restore ? 710 : 640);
+        MinimumSize = new Size(916, mode == RecoveryMode.Restore ? 660 : 560);
+        Padding = new Padding(18, 12, 18, 8);
 
-        _tips = new ToolTip();
-
-        var options = BuildOptions();
-        var progress = BuildProgress();
-        var buttons = BuildButtons();
-        var list = BuildListCard();
-        var header = BuildHeader();
-
-        Controls.Add(options);      // Fill — раскладывается последним
-        Controls.Add(progress);     // Bottom
-        Controls.Add(buttons);      // Bottom
-        Controls.Add(list);         // Top
-        Controls.Add(header);       // Top
-
+        _options = mode switch
+        {
+            RecoveryMode.Restore => BuildOptions(),
+            RecoveryMode.Verify => BuildChecks(),
+            _ => BuildProtection()
+        };
+        _options.Dock = DockStyle.Bottom;
+        _options.Height = mode switch { RecoveryMode.Restore => 207, RecoveryMode.Verify => 152, _ => 70 };
+        Controls.Add(BuildListCard());
+        Controls.Add(_options);
+        Controls.Add(BuildProgress());
+        Controls.Add(BuildButtons());
+        Controls.Add(BuildHeader());
+        EnableActions();
         FormClosing += (_, e) =>
         {
             if (_busy)
             {
-                var answer = MessageBox.Show(this,
-                    "Восстановление ещё выполняется. Прервать его?\n" +
-                    "Прерванная копия дисков может остаться в целевой папке.",
-                    "ГиперВ Резерв", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-                if (answer != DialogResult.Yes)
-                {
-                    e.Cancel = true;
-                    return;
-                }
-                _cts?.Cancel();
+                e.Cancel = true;
+                if (_canCancel) Cancel();
+                else _lblStatus.Text = "Дождитесь окончания операции.";
+                return;
             }
             _closed = true;
+        };
+        FormClosed += (_, _) =>
+        {
+            foreach (var path in _connected) NetworkShare.Disconnect(path);
+            _tips.Dispose();
         };
     }
 
     private Panel BuildHeader()
     {
-        var panel = new Panel { Dock = DockStyle.Top, Height = 52, BackColor = Theme.Window };
-
+        var panel = new Panel { Dock = DockStyle.Top, Height = 68 };
         panel.Controls.Add(new Label
         {
-            Text = "Восстановление из копии",
-            Font = Theme.Title,
-            ForeColor = Theme.Text,
-            AutoSize = true,
-            Location = new Point(2, 0)
+            Text = Text + (_filter.Count == 1 ? "   ·   " + _filter.First() : ""),
+            Font = Theme.Title, Dock = DockStyle.Top, Height = 32, AutoEllipsis = true, UseMnemonic = false
         });
+        var text = _mode switch
+        {
+            RecoveryMode.Manage => "Выделите версии с Ctrl или Shift. Закрепление защищает от ротации и ручной очистки в выбранной папке.",
+            RecoveryMode.Verify => "Сверьте SHA-256, проверьте цепочки VHD или запустите отдельную машину без сети. Результаты сохраняются на хосте.",
+            _ => "Выберите точку возврата и папку назначения. Перед восстановлением вы увидите план действий."
+        };
         panel.Controls.Add(new Label
         {
-            Text = "выберите копию, задайте имя машины и целевые папки — программа восстановит её средствами Hyper-V",
-            Font = Theme.Subtitle,
-            ForeColor = Theme.TextSecondary,
-            AutoSize = true,
-            Location = new Point(4, 28)
+            Text = text, Font = Theme.Subtitle, ForeColor = Theme.TextSecondary, AutoEllipsis = true,
+            Dock = DockStyle.Bottom, Height = 31
         });
-
         return panel;
+    }
+
+    private static RoundedButton Button(string text, int width, Action click,
+        RoundedButton.ButtonKind kind = RoundedButton.ButtonKind.Neutral)
+    {
+        var button = new RoundedButton { Text = text, Width = width, Height = 35, Appearance = kind };
+        button.Click += (_, _) => click();
+        return button;
     }
 
     private Panel BuildListCard()
     {
-        var card = new RoundedPanel { Dock = DockStyle.Top, Height = 244, Padding = new Padding(12, 8, 12, 8) };
-
-        var head = new Panel { Dock = DockStyle.Top, Height = 38, BackColor = Theme.Card };
-        _lblListTitle = new Label
-        {
-            Text = "Доступные копии",
-            Font = Theme.BodyBold,
-            ForeColor = Theme.Text,
-            AutoSize = true,
-            Location = new Point(2, 0)
-        };
-        head.Controls.Add(_lblListTitle);
-        head.Controls.Add(new Label
-        {
-            Text = "найдены в общей папке копий и в индивидуальных папках машин",
-            Font = Theme.Small,
-            ForeColor = Theme.TextSecondary,
-            AutoSize = true,
-            Location = new Point(2, 18)
-        });
-
-        _btnRefresh = new RoundedButton { Text = "Обновить", Glyph = "refresh", Size = new Size(108, 28) };
-        _btnRefresh.Click += (_, _) => ReloadCopies();
-
-        head.Controls.Add(_btnRefresh);
+        var card = new RoundedPanel { Dock = DockStyle.Fill, Padding = new Padding(14, 10, 14, 8) };
+        var head = new Panel { Dock = DockStyle.Top, Height = 44, BackColor = Theme.Card };
+        _source.Font = Theme.Body;
+        _source.Items.Add(new Source("Локальные папки из настроек"));
+        foreach (var path in _settings.PerVm.Values.Select(r => r.NetworkPath).Prepend(_settings.NetworkPath)
+                     .Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.OrdinalIgnoreCase))
+            _source.Items.Add(new Source("NAS  ·  " + path, path.Trim(), true));
+        _source.SelectedIndex = 0;
+        _source.SelectionChangeCommitted += (_, _) => _ = ReloadAsync();
+        _source.DropDownWidth = 580;
+        _source.BackColor = Theme.Card;
+        _source.ForeColor = Theme.Text;
+        _source.FlatStyle = FlatStyle.Flat;
+        _sourceActions.Add(Button("Из другой папки…", 150, BrowseSource));
+        if (_mode != RecoveryMode.Manage && !string.IsNullOrWhiteSpace(_settings.FtpHost))
+            _sourceActions.Add(Button(_settings.FtpTlsMode == 0 ? "Скачать с FTP…" : "Скачать с FTPS…", 144, () => _ = FtpAsync()));
+        _sourceActions.Add(Button("Обновить", 110, () => _ = ReloadAsync()));
+        head.Controls.Add(_source);
+        foreach (var action in _sourceActions) head.Controls.Add(action);
         head.Resize += (_, _) =>
         {
-            _btnRefresh.Location = new Point(head.Width - _btnRefresh.Width - 2, 4);
+            var right = head.Width;
+            foreach (var action in _sourceActions.AsEnumerable().Reverse())
+            {
+                action.Location = new Point(right - action.Width, 1);
+                right -= action.Width + 8;
+            }
+            _source.SetBounds(0, Math.Max(0, (37 - _source.Height) / 2), Math.Max(100, right), _source.Height);
         };
-        _tips.SetToolTip(_btnRefresh, "Перечитать папки копий");
 
         _lblDetails = new Label
         {
-            Dock = DockStyle.Bottom,
-            Height = 42,
-            Font = Theme.Small,
-            ForeColor = Theme.TextSecondary,
-            AutoEllipsis = true
+            Dock = DockStyle.Bottom, Height = 45, Font = Theme.Small, ForeColor = Theme.TextSecondary,
+            AutoEllipsis = true, UseMnemonic = false, TextAlign = ContentAlignment.MiddleLeft
         };
-
-        _imgTrash = TrashIcon();
-
-        _lv = new IconListView
-        {
-            View = View.Details,
-            FullRowSelect = true,
-            HideSelection = false,
-            GridLines = false,
-            Dock = DockStyle.Fill,
-            BorderStyle = BorderStyle.None,
-            BackColor = Theme.Card,
-            ForeColor = Theme.Text,
-            Font = Theme.Body,
-            HeaderStyle = ColumnHeaderStyle.Nonclickable,
-            RowIcon = _imgTrash,
-            IconColumn = ColTrash
-        };
-        _lv.Columns.Add("Виртуальная машина", 190);
-        _lv.Columns.Add("Дата копии", 130);
-        _lv.Columns.Add("Тип", 140);
-        _lv.Columns.Add("Размер", 90);
-        _lv.Columns.Add("", 34);      // маленькое красное ведро — удалить эту копию
+        _lv.View = View.Details;
+        _lv.FullRowSelect = true;
+        _lv.HideSelection = false;
+        _lv.MultiSelect = _mode == RecoveryMode.Manage;
+        _lv.Dock = DockStyle.Fill;
+        _lv.BorderStyle = BorderStyle.None;
+        _lv.BackColor = Theme.Card;
+        _lv.ForeColor = Theme.Text;
+        _lv.Font = Theme.Body;
+        _lv.HeaderStyle = ColumnHeaderStyle.Nonclickable;
+        _lv.Columns.Add("Виртуальная машина", 185);
+        _lv.Columns.Add("Дата копии", 146);
+        _lv.Columns.Add("Тип", 148);
+        _lv.Columns.Add("Размер", 104);
+        _lv.Columns.Add("Защита", 151);
+        _lv.Columns.Add("SHA-256", 154);
         _lv.SelectedIndexChanged += (_, _) => OnCopySelected();
-        _lv.KeyDown += (_, e) =>
-        {
-            if (e.KeyCode != Keys.Delete) return;
-            e.Handled = true;
-            DeleteSelectedCopy();
-        };
-        _lv.MouseDown += (_, e) =>
-        {
-            if (e.Button != MouseButtons.Left) return;
-            try
-            {
-                // клик по маленькому красному ведру — удалить именно эту копию
-                if (!_lv.HitIcon(e.Location)) return;
-                var hit = _lv.HitTest(e.Location);
-                if (hit.Item == null) return;
-                BeginInvoke(new Action(() => DeleteCopyOf(hit.Item.Tag as BackupCopyInfo)));
-            }
-            catch (Exception ex)
-            {
-                AppLog.Warn("Ошибка удаления копии из списка: " + ex.Message);
-            }
-        };
 
         card.Controls.Add(_lv);
         card.Controls.Add(_lblDetails);
         card.Controls.Add(head);
         return card;
+    }
+
+    private Panel BuildChecks()
+    {
+        var panel = new Panel { Padding = new Padding(0, 12, 0, 0) };
+        var table = new TableLayoutPanel { Dock = DockStyle.Top, Height = 135, ColumnCount = 3 };
+        table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 168));
+        table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 204));
+        table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        foreach (var (kind, title) in new[] { (RecoveryCheck.Hash, "SHA-256"), (RecoveryCheck.Chain, "Цепочки VHD"),
+                                             (RecoveryCheck.Boot, "Пробная загрузка") })
+        {
+            var label = Hint("");
+            label.AutoEllipsis = true;
+            label.UseMnemonic = false;
+            _checks.Add(kind, label);
+            AddRow(table, title, SectionTitle(""), label, 44);
+        }
+        panel.Controls.Add(table);
+        return panel;
+    }
+
+    private Panel BuildProtection()
+    {
+        var row = new FlowLayoutPanel { Padding = new Padding(0, 14, 0, 0), WrapContents = false };
+        _expiry.Margin = new Padding(6, 10, 0, 0);
+        _until.Margin = new Padding(4, 8, 12, 0);
+        _expiry.CheckedChanged += (_, _) => _until.Enabled = _expiry.Checked;
+        row.Controls.AddRange([new Label
+        {
+            Text = "Защита от удаления", AutoSize = true, Font = Theme.BodyBold,
+            Margin = new Padding(0, 10, 8, 0)
+        }, _expiry, _until]);
+        var pin = Button("Закрепить", 125, () => _ = ManageAsync(ManageAction.Pin), RoundedButton.ButtonKind.Accent);
+        var unpin = Button("Снять защиту…", 138, () => _ = ManageAsync(ManageAction.Unpin));
+        _requiresSelection.AddRange([pin, unpin]);
+        row.Controls.AddRange([pin, unpin, new Label
+        {
+            Text = "Без даты — бессрочно", AutoSize = true, Margin = new Padding(10, 10, 0, 0),
+            ForeColor = Theme.TextSecondary
+        }]);
+        return row;
     }
 
     private Panel BuildOptions()
@@ -283,8 +278,8 @@ public sealed class RestoreForm : Form
         AddRow(table, "", _chkStart, null, 26);
 
         AddRow(table, "", Hint(
-            "Экспорт Hyper-V: диски и конфигурация копируются в указанные папки. " +
-            "Копия-контрольная точка: запускается готовый restore.ps1 из папки копии."), null, 40);
+            "Из экспорта Hyper-V программа импортирует диски и конфигурацию. " +
+            "Для контрольной точки она создаёт ВМ по описанию дисков из vm-info.json."), null, 40);
         host.Controls.Add(table);
         return host;
     }
@@ -298,7 +293,7 @@ public sealed class RestoreForm : Form
             Text = "Готов к работе",
             Font = Theme.BodyBold,
             ForeColor = Theme.Text,
-            AutoSize = true,
+            AutoEllipsis = true, UseMnemonic = false, Width = 830, Height = 21,
             Location = new Point(2, 2)
         };
         _lblStatus = new Label
@@ -306,12 +301,12 @@ public sealed class RestoreForm : Form
             Text = "",
             Font = Theme.Small,
             ForeColor = Theme.TextSecondary,
-            AutoSize = true,
-            Location = new Point(2, 24)
+            AutoEllipsis = true, UseMnemonic = false, Width = 830, Height = 18,
+            Location = new Point(2, 23)
         };
 
         _pb = new RoundedProgressBar { BarHeight = 8, Location = new Point(2, 40), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
-        panel.Resize += (_, _) => _pb.Width = Math.Max(50, panel.Width - 4);
+        panel.Resize += (_, _) => _lblPhase.Width = _lblStatus.Width = _pb.Width = Math.Max(50, panel.Width - 4);
 
         panel.Controls.Add(_lblPhase);
         panel.Controls.Add(_lblStatus);
@@ -319,221 +314,272 @@ public sealed class RestoreForm : Form
         return panel;
     }
 
+
     private Panel BuildButtons()
     {
-        // Высота панели 60: внутри (8 px сверху и снизу) остаётся 44 px —
-        // кнопки по 40 px помещаются целиком, иначе низ срезается.
-        var bar = new Panel { Dock = DockStyle.Bottom, Height = 60, BackColor = Theme.Window, Padding = new Padding(0, 8, 0, 8) };
-
-        _btnRestore = new RoundedButton
+        var bar = new FlowLayoutPanel
         {
-            Text = "Восстановить",
-            Glyph = "restore",
-            Appearance = RoundedButton.ButtonKind.Success,
-            Pill = true,
-            Bold = true,
-            Size = new Size(190, 40),
-            Font = Theme.BodyBold,
-            Margin = new Padding(0, 2, 8, 2)
+            Dock = DockStyle.Bottom, Height = 56, FlowDirection = FlowDirection.RightToLeft,
+            WrapContents = false, Padding = new Padding(0, 8, 0, 0)
         };
-        _btnRestore.Click += (_, _) => _ = RestoreAsync();
-
-        _btnClose = new RoundedButton
+        _close = Button("Закрыть", 120, () => { if (_busy) Cancel(); else Close(); });
+        bar.Controls.Add(_close);
+        void Add(RoundedButton button)
         {
-            Text = "Закрыть",
-            Size = new Size(130, 40),
-            Margin = new Padding(0, 2, 0, 2)
-        };
-        _btnClose.Click += (_, _) => Close();
-
-        // Массовое удаление осталось отдельной кнопкой без значка ведра:
-        // единственные корзины в окне — маленькие красные у каждой копии.
-        _btnDeleteAll = new RoundedButton
+            _requiresSelection.Add(button);
+            bar.Controls.Add(button);
+        }
+        if (_mode == RecoveryMode.Manage)
         {
-            Text = "Удалить все копии",
-            Size = new Size(180, 40),
-            Enabled = false,
-            Margin = new Padding(0, 2, 0, 2)
-        };
-        _btnDeleteAll.Click += (_, _) => DeleteAllCopies();
-
-        var actions = new FlowLayoutPanel
+            Add(Button("Удалить выбранные…", 194, () => _ = ManageAsync(ManageAction.Delete), RoundedButton.ButtonKind.Danger));
+            Add(Button("Отменить отправки…", 200, () => _ = ManageAsync(ManageAction.CancelPending)));
+        }
+        else
         {
-            Dock = DockStyle.Right,
-            FlowDirection = FlowDirection.RightToLeft,
-            WrapContents = false,
-            Width = 340,
-            Height = 44,
-            BackColor = Theme.Window,
-            Padding = new Padding(0, 0, 0, 0)
-        };
-        actions.Controls.Add(_btnClose);
-        actions.Controls.Add(_btnRestore);
-
-        var remove = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Left,
-            FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
-            Width = 200,
-            Height = 44,
-            BackColor = Theme.Window,
-            Padding = new Padding(0, 0, 0, 0)
-        };
-        remove.Controls.Add(_btnDeleteAll);
-
-        bar.Controls.Add(actions);
-        bar.Controls.Add(remove);
+            if (_mode == RecoveryMode.Restore)
+                Add(Button("Восстановить…", 165, () => _ = RestoreAsync(), RoundedButton.ButtonKind.Accent));
+            Add(Button("Пробный запуск…", 164, () => _ = VerifyAsync(RecoveryCheck.Boot)));
+            Add(Button("Проверить цепочки", 170, () => _ = VerifyAsync(RecoveryCheck.Chain)));
+            Add(Button("Сверить SHA-256", 154, () => _ = VerifyAsync(RecoveryCheck.Hash),
+                _mode == RecoveryMode.Verify ? RoundedButton.ButtonKind.Accent : RoundedButton.ButtonKind.Neutral));
+        }
         return bar;
     }
 
-    // ─────────────────────────────── Список копий ───────────────────────────────
-
-    /// <summary>Перечитывает папки копий и заполняет список.</summary>
-    private void ReloadCopies()
+    private void EnableActions()
     {
-        var selected = SelectedCopy()?.Folder ?? "";
+        _lv.Enabled = _source.Enabled = !_busy;
+        foreach (var action in _sourceActions) action.Enabled = !_busy;
+        foreach (var action in _requiresSelection) action.Enabled = !_busy && _lv.SelectedItems.Count > 0;
+        _options.Enabled = !_busy && _lv.SelectedItems.Count > 0;
+        _close.Enabled = !_busy || _canCancel;
+        _close.Text = _busy && _canCancel ? "Отменить" : "Закрыть";
+    }
 
-        _copies.Clear();
+    private void Cancel()
+    {
+        if (!_canCancel) return;
+        _cts?.Cancel();
+        _lblPhase.Text = "Ожидание отмены…";
+        _close.Enabled = false;
+    }
+
+    private void Phase(string text)
+    {
+        PostProgress(new BackupProgress { Phase = text, Indeterminate = true });
+    }
+
+    private async Task RunAsync(string phase, bool canCancel, Func<CancellationToken, Task<string>> action)
+    {
+        if (_busy) return;
+        _busy = true;
+        _canCancel = canCancel;
+        using var cts = _cts = new CancellationTokenSource();
+        EnableActions();
+        Phase(phase);
         try
         {
-            _copies.AddRange(RestoreEngine.Scan(_settings));
+            var summary = await action(cts.Token);
+            _lblPhase.Text = summary;
+            _lblStatus.Text = "";
+            if (summary.Length > 0) _pb.SetProgress(1, 1);
+            else _pb.Reset();
+        }
+        catch (OperationCanceledException)
+        {
+            _pb.Reset();
+            _lblPhase.Text = "Операция отменена";
+            _lblStatus.Text = "";
         }
         catch (Exception ex)
         {
-            AppLog.Warn("Не удалось найти копии: " + ex.Message);
-            _lblStatus.Text = "Не удалось прочитать папки копий: " + ex.Message;
+            _pb.Reset();
+            _lblPhase.Text = "Операция не завершена";
+            _lblStatus.Text = ex.Message;
+            AppLog.Warn(phase + " · " + ex.Message);
+            MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
-
-        FillList(selected);
+        finally
+        {
+            _busy = _canCancel = false;
+            _cts = null;
+            EnableActions();
+        }
     }
 
-    /// <summary>Заполняет список найденными копиями.</summary>
+    private void BrowseSource()
+    {
+        using var dlg = new FolderBrowserDialog
+        {
+            Description = "Выберите хранилище, папку машины или отдельную копию",
+            UseDescriptionForTitle = true, ShowNewFolderButton = false
+        };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        UseLocalFolder(dlg.SelectedPath);
+        _ = ReloadAsync();
+    }
+
+    private void UseLocalFolder(string path)
+    {
+        var source = new Source("Папка  ·  " + path, path);
+        if (!_source.Items.Contains(source)) _source.Items.Add(source);
+        _source.SelectedItem = source;
+    }
+
+    private Task ReloadAsync() => RunAsync("Поиск копий…", true, async ct =>
+    {
+        var selected = SelectedCopy()?.Folder ?? "";
+        _copies.Clear();
+        FillList();
+        var source = (Source)_source.SelectedItem!;
+        var warnings = new List<string>();
+        var copies = await Task.Run(() =>
+        {
+            if (source.Nas && !Directory.Exists(source.Path))
+            {
+                var (ok, error) = NetworkShare.Connect(source.Path, _settings.NetworkUser, _settings.NetworkPassword);
+                if (!ok) throw new IOException(error);
+                _connected.Add(source.Path);
+            }
+            var roots = source.Path.Length > 0
+                ? new[] { source.Path }
+                : _settings.PerVm.Values.Select(x => x.BackupRoot).Prepend(_settings.BackupRoot);
+            return RestoreEngine.ScanFolders(roots, warnings.Add, ct);
+        }, ct);
+        _copies.AddRange(copies);
+        FillList(selected);
+        foreach (var warning in warnings) AppLog.Warn("Поиск копий · " + warning);
+        _tips.SetToolTip(_lblPhase, string.Join(Environment.NewLine, warnings));
+        return warnings.Count == 0 ? "Найдено копий — " + _lv.Items.Count
+            : $"Найдено копий — {_lv.Items.Count} · недоступно папок — {warnings.Count} · {warnings[0]}";
+    });
+
+    private Task FtpAsync() => RunAsync("Чтение каталога FTP…", true, async ct =>
+    {
+        var errors = new List<string>();
+        var copies = await Task.Run(() => RecoverySources.ListFtpAsync(_settings, _filter, ct, errors.Add), ct);
+        ct.ThrowIfCancellationRequested();
+        foreach (var warning in errors) AppLog.Warn("FTP · " + warning);
+        if (copies.Count == 0)
+            return errors.FirstOrDefault() ?? "Подходящих версий на сервере нет.";
+        var choice = RecoverySources.PickRemote(this, copies, _settings.FtpHost);
+        if (choice == null) return "";
+        using var dlg = new FolderBrowserDialog
+        {
+            Description = "В выбранной папке будет создан отдельный каталог с копией",
+            UseDescriptionForTitle = true
+        };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return "";
+        var target = Path.Combine(dlg.SelectedPath, choice.Stamp);
+        if (Directory.Exists(target) || File.Exists(target))
+            target += "_FTP_" + Guid.NewGuid().ToString("N")[..8];
+        Phase("Загрузка и проверка копии с FTP…");
+        var copy = await Task.Run(() => RecoverySources.DownloadAsync(_settings, choice, target, ct), ct);
+        UseLocalFolder(copy.Folder);
+        _copies.Clear();
+        _copies.Add(copy);
+        if (copy.HasManifest) Record(copy, RecoveryCheck.Hash, true, "SHA-256 совпадают после скачивания.");
+        FillList(copy.Folder);
+        return "Скачано с FTP · " + copy.Folder;
+    });
+
     private void FillList(string selectedFolder = "")
     {
-        // Показываем копии выбранных в главном окне машин (если машины выбраны).
         var shown = FilterCopies(_copies, _filter);
-        _shown.Clear();
-        _shown.AddRange(shown);
-
-        _lblListTitle.Text = _filter.Count == 1
-            ? "Копии машины «" + _filter.First() + "»"
-            : _filter.Count > 1
-                ? $"Копии машин ({_filter.Count} выбрано)"
-                : "Доступные копии";
-
         _lv.BeginUpdate();
         try
         {
             _lv.Items.Clear();
             foreach (var copy in shown)
             {
-                var item = new ListViewItem(copy.VmName) { Tag = copy };
-                item.SubItems.Add(copy.CreatedText);
-                item.SubItems.Add(copy.KindText);
-                item.SubItems.Add(copy.SizeText);
-                item.SubItems.Add("");                          // маленькое красное ведро (рисуется значком)
+                var check = RecoveryCheckResult.Read(copy.Folder, RecoveryCheck.Hash);
+                var status = !copy.HasManifest ? "Нет сумм" :
+                    check == null ? "Не проверено" : (check.Ok ? "Да · " : "Ошибка · ") + check.When.ToLocalTime().ToString("dd.MM.yy HH:mm");
+                var item = new ListViewItem(new[] { copy.VmName, copy.CreatedText, copy.KindText, copy.SizeText, copy.Pin.Text, status })
+                { Tag = copy };
                 _lv.Items.Add(item);
-
-                if (string.Equals(copy.Folder, selectedFolder, StringComparison.OrdinalIgnoreCase))
-                    item.Selected = true;
+                if (string.Equals(copy.Folder, selectedFolder, StringComparison.OrdinalIgnoreCase)) item.Selected = true;
             }
         }
-        finally
-        {
-            _lv.EndUpdate();
-        }
+        finally { _lv.EndUpdate(); }
+        if (_lv.Items.Count > 0 && _lv.SelectedItems.Count == 0) _lv.Items[0].Selected = true;
+        OnCopySelected();
+    }
 
-        if (_lv.Items.Count == 0)
+    private enum ManageAction { Pin, Unpin, Delete, CancelPending }
+
+    private async Task ManageAsync(ManageAction action)
+    {
+        if (_busy || _mode != RecoveryMode.Manage) return;
+        var copies = _lv.SelectedItems.Cast<ListViewItem>().Select(item => (BackupCopyInfo)item.Tag!).ToArray();
+        if (copies.Length == 0) return;
+        var until = _expiry.Checked ? new DateTimeOffset(_until.Value) : (DateTimeOffset?)null;
+        if (action == ManageAction.Delete)
         {
-            _lblDetails.Text = _filter.Count > 0
-                ? "У выбранных машин копий не найдено. Проверьте папку копий в настройках."
-                : "Копии не найдены. Проверьте папку копий в настройках.";
-            _lblPhase.Text = "Нет доступных копий";
-            SetFieldsEnabled(false);
+            if (copies.Any(x => x.Pin.Active))
+            {
+                MessageBox.Show(this, "Среди выбранных версий есть закреплённые. Исключите их из списка или снимите защиту.", Text);
+                return;
+            }
+            if (!RecoverySources.ConfirmDelete(this, copies)) return;
+        }
+        else if (action == ManageAction.CancelPending && MessageBox.Show(this,
+            $"Отменить все ожидающие отправки выбранных версий ({copies.Length})?\n" +
+            "Файлы останутся на месте. При следующей ротации незакреплённые версии могут быть удалены.",
+            Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
             return;
-        }
-
-        if (_lv.SelectedItems.Count == 0) _lv.Items[0].Selected = true;
-        _lblDetails.Text = shown.Count + " копий найдено.";
-        _lblPhase.Text = "Готов к работе";
-        UpdateDeleteButtons();
-        OnCopySelected();   // сведения о выбранной копии
-    }
-
-    /// <summary>Копии, показанные в списке (с учётом фильтра по машине).</summary>
-    private readonly List<BackupCopyInfo> _shown = new();
-
-    private void UpdateDeleteButtons()
-    {
-        var can = _lv.Items.Count > 0 && !_busy;
-        _btnDeleteAll.Enabled = can;
-    }
-
-    /// <summary>Удаляет выбранную копию (после подтверждения).</summary>
-    private void DeleteSelectedCopy()
-    {
-        if (_busy) return;
-        DeleteCopyOf(SelectedCopy());
-    }
-
-    /// <summary>
-    /// Удаляет конкретную копию — по маленькому красному ведру в её строке
-    /// или по клавише Del. Копия удаляется только после подтверждения.
-    /// </summary>
-    private void DeleteCopyOf(BackupCopyInfo? copy)
-    {
-        if (_busy || copy == null) return;
-
-        var answer = MessageBox.Show(this,
-            "Удалить копию?\n\n" +
-            "Машина: " + copy.VmName + "\n" +
-            "Дата копии: " + copy.CreatedText + "\n" +
-            "Объём: " + copy.SizeText + "\n" +
-            "Папка: " + copy.Folder + "\n\n" +
-            "Копию будет нельзя восстановить. Действие необратимо.",
-            "ГиперВ Резерв", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
-        if (answer != DialogResult.Yes) return;
-
-        if (!RestoreEngine.DeleteCopy(copy.Folder, msg => Log(msg)))
-        {
-            MessageBox.Show(this, "Не удалось удалить копию. Подробности — в журнале.",
-                "ГиперВ Резерв", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        else if (action == ManageAction.Unpin && MessageBox.Show(this,
+            $"Снять защиту с выбранных копий ({copies.Length})? При следующей ротации они могут быть удалены.",
+            Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
             return;
-        }
-
-        AppLog.Info("Копия удалена вручную: " + copy.Folder);
-        ReloadCopies();
-    }
-
-    /// <summary>Удаляет все показанные копии (после подтверждения).</summary>
-    private void DeleteAllCopies()
-    {
-        if (_busy || _shown.Count == 0) return;
-
-        var names = _shown.Select(c => c.VmName).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        var total = _shown.Sum(c => c.SizeBytes);
-        var whose = names.Count == 1 ? "машины «" + names[0] + "»" : "выбранных машин (" + names.Count + ")";
-
-        var answer = MessageBox.Show(this,
-            "Удалить все копии " + whose + "?\n\n" +
-            "Копий: " + _shown.Count + ", общий объём: " + ThrottledCopier.FormatBytes(total) + "\n\n" +
-            "Копии будут удалены безвозвратно — восстановить из них машину уже не получится.",
-            "ГиперВ Резерв", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
-        if (answer != DialogResult.Yes) return;
-
-        var failed = 0;
-        foreach (var copy in _shown)
+        var failures = new List<string>();
+        await RunAsync("Обновление хранилища…", false, async _ =>
         {
-            if (!RestoreEngine.DeleteCopy(copy.Folder, msg => Log(msg))) failed++;
-        }
-
-        AppLog.Info($"Удаление копий по запросу: всего {_shown.Count}, с ошибкой {failed}.");
-        ReloadCopies();
-
-        if (failed > 0)
-            MessageBox.Show(this, "Часть копий удалить не удалось. Подробности — в журнале.",
-                "ГиперВ Резерв", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            await Task.Run(() =>
+            {
+                foreach (var copy in copies)
+                {
+                    try
+                    {
+                        if (action == ManageAction.CancelPending)
+                        {
+                            if (!DestinationStore.CancelPending(copy.VmName, copy.Folder))
+                                throw new InvalidOperationException("Нет ожидающих отправок для этой версии.");
+                        }
+                        else if (action == ManageAction.Delete)
+                        {
+                            var reason = "";
+                            if (!RestoreEngine.DeleteCopy(copy.Folder, s => { reason = s; AppLog.Info(s); }, copy))
+                                throw new IOException(reason.Length > 0 ? reason : "Копия защищена, изменилась или недоступна.");
+                            var eff = _settings.ForVm(copy.VmName);
+                            var dir = Path.GetDirectoryName(copy.Folder)!;
+                            if (!string.IsNullOrWhiteSpace(eff.NetworkPath) &&
+                                string.Equals(dir, Path.Combine(eff.NetworkPath, BackupEngine.SafeName(copy.VmName)), StringComparison.OrdinalIgnoreCase))
+                            {
+                                using var lease = DestinationStore.Acquire(copy.VmName);
+                                DestinationStore.Record(eff, copy.VmName, "nas", DestinationStore.Scan(dir, copy.VmName));
+                            }
+                        }
+                        else
+                        {
+                            using var lease = DestinationStore.Acquire(copy.VmName);
+                            if (action == ManageAction.Pin) CopySafety.SetPin(copy.Folder, until);
+                            else CopySafety.ClearPin(copy.Folder);
+                        }
+                        AppLog.Info($"Изменено хранилище · {action} · {copy.Folder}");
+                    }
+                    catch (Exception ex)
+                    {
+                        failures.Add(copy.Folder + " — " + ex.Message);
+                        AppLog.Warn(failures[^1]);
+                    }
+                }
+            });
+            return "";
+        });
+        await ReloadAsync();
+        _lblPhase.Text = $"Обработано версий — {copies.Length - failures.Count} · ошибок — {failures.Count}";
+        if (failures.Count != 0) MessageBox.Show(this, string.Join("\n", failures.Take(6)), Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 
     private BackupCopyInfo? SelectedCopy()
@@ -557,38 +603,136 @@ public sealed class RestoreForm : Form
         return copies.Where(c => names.Contains(c.VmName)).ToList();
     }
 
-    /// <summary>Показывает сведения о выбранной копии и подставляет имя машины.</summary>
+
     private void OnCopySelected()
     {
+        EnableActions();
         var copy = SelectedCopy();
         if (copy == null)
         {
-            _lblDetails.Text = "";
+            _lblDetails.Text = _lv.Items.Count == 0
+                ? "Здесь нет доступных копий. Выберите другой источник или проверьте права доступа."
+                : "Выберите копию.";
+            foreach (var label in _checks.Values) label.Text = "";
             return;
         }
-
-        var consistency = string.IsNullOrWhiteSpace(copy.Consistency) ? "не указана" : copy.Consistency;
-        _lblDetails.Text = "Папка копии: " + copy.Folder + Environment.NewLine +
-                           "Тип: " + copy.KindText + " · объём: " + copy.SizeText + " · консистентность: " + consistency;
-
+        if (_lv.SelectedItems.Count > 1)
+        {
+            var bytes = _lv.SelectedItems.Cast<ListViewItem>().Sum(x => ((BackupCopyInfo)x.Tag!).SizeBytes);
+            _lblDetails.Text = $"Выбрано версий — {_lv.SelectedItems.Count}  ·  {ThrottledCopier.FormatBytes(bytes)}";
+            return;
+        }
+        _lblDetails.Text = copy.Folder + Environment.NewLine + copy.Consistency;
+        _tips.SetToolTip(_lblDetails, _lblDetails.Text);
+        if (_mode == RecoveryMode.Verify)
+        {
+            foreach (var (kind, detail) in _checks)
+            {
+                var last = RecoveryCheckResult.Read(copy.Folder, kind);
+                var status = (Label)((TableLayoutPanel)detail.Parent!).GetControlFromPosition(1, (int)kind)!;
+                status.Text = last?.Summary ?? "Не запускалась";
+                status.ForeColor = last == null ? Theme.TextSecondary : last.Ok ? Theme.Success : Theme.Danger;
+                detail.Text = last?.Details ?? kind switch
+                {
+                    RecoveryCheck.Hash => copy.HasManifest ? "Сопоставить каждый файл с исходным списком." : "У этой версии нет исходных сумм.",
+                    RecoveryCheck.Chain => "Проверить связи родительских дисков в Hyper-V.",
+                    _ => "Новая ВМ с копиями дисков, без сетевых адаптеров."
+                };
+                _tips.SetToolTip(detail, detail.Text);
+            }
+        }
+        if (_mode != RecoveryMode.Restore) return;
         if (_txtName.Text.Trim().Length == 0 || _txtName.Text.Trim() == _lastSuggestedName)
             _txtName.Text = copy.VmName;
-
         _lastSuggestedName = copy.VmName;
-        UpdateForCopy(copy);
+        _chkNewId.Enabled = copy.IsExport;
+        if (!copy.IsExport) _chkNewId.Checked = true;
+        _lblHintDest.Text = "Сюда будут скопированы диски и конфигурация";
     }
 
-    /// <summary>Меняет подписи и доступность полей под тип копии.</summary>
-    private void UpdateForCopy(BackupCopyInfo copy)
+    private static void Record(BackupCopyInfo copy, RecoveryCheck kind, bool ok, string details)
     {
-        var checkpoint = !copy.IsExport;
+        new RecoveryCheckResult(DateTimeOffset.Now, ok, details).Save(copy.Folder, kind);
+        AppLog.Info($"Проверка · {kind} · {copy.VmName} · {copy.Folder} · {details}");
+    }
 
-        _chkNewId.Enabled = !checkpoint && !_busy;
-        _chkNewId.Checked = _chkNewId.Enabled && _chkNewId.Checked;
+    private async Task CheckAsync(BackupCopyInfo copy, RecoveryCheck kind, string? dest, CancellationToken ct)
+    {
+        RecoveryChecks.Link[]? links = null;
+        var stages = kind == RecoveryCheck.Boot
+            ? new[] { RecoveryCheck.Hash, RecoveryCheck.Chain, RecoveryCheck.Boot } : new[] { kind };
+        foreach (var stage in stages)
+        {
+            ct.ThrowIfCancellationRequested();
+            string result;
+            try
+            {
+                switch (stage)
+                {
+                    case RecoveryCheck.Hash:
+                        Phase("Сверка контрольных сумм…");
+                        await CopySafety.VerifyManifestAsync(copy.Folder, ct, (done, total) => PostProgress(
+                            new BackupProgress { Phase = "Сверка SHA-256", Done = done, Total = total }));
+                        result = "Все файлы совпадают с исходными суммами SHA-256.";
+                        break;
+                    case RecoveryCheck.Chain:
+                        Phase("Проверка цепочек в Hyper-V…");
+                        links = RecoveryChecks.VerifyChains(copy, ct);
+                        result = $"Проверено дисков — {links.Length}. Цепочки доступны, Test-VHD пройден.";
+                        break;
+                    default:
+                        result = await RecoveryChecks.BootAsync(copy, links!, dest!, Phase, ct);
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                var message = stage == RecoveryCheck.Boot
+                    ? ex.Message + "\nПроверьте клон «" + Path.GetFileName(dest) + "» в Hyper-V и папку " + dest +
+                      ". Автоматическая очистка не выполняется."
+                    : ex.Message;
+                Record(copy, stage, false, message);
+                if (stage == RecoveryCheck.Boot) throw new InvalidOperationException(message, ex);
+                throw;
+            }
+            Record(copy, stage, true, result);
+        }
+    }
 
-        _lblHintDest.Text = checkpoint
-            ? "сюда — машина и её диски (обязательно)"
-            : "сюда — диски и конфигурация машины";
+    private async Task VerifyAsync(RecoveryCheck kind)
+    {
+        if (_busy || SelectedCopy() is not { } copy) return;
+        string? dest = null;
+        if (kind == RecoveryCheck.Boot)
+        {
+            using var dlg = new FolderBrowserDialog
+            {
+                Description = "Выберите локальную папку для пробной машины. Внутри появится новый каталог.",
+                UseDescriptionForTitle = true
+            };
+            if (dlg.ShowDialog(this) != DialogResult.OK) return;
+            var name = "HvTest-" + Guid.NewGuid().ToString("N")[..12];
+            dest = Path.Combine(dlg.SelectedPath, name);
+            if (MessageBox.Show(this, $"Пробная загрузка «{copy.VmName}» · {copy.CreatedText}\n{copy.Folder}\n\n" +
+                "Сначала будут проверены SHA-256 и цепочка VHD. Поддерживается одна цепочка системного диска.\n" +
+                $"Будет создана и запущена ВМ «{name}» с новым ID, без сетевых адаптеров и автозапуска. Копия дисков — до {copy.SizeText}.\n{dest}\n\n" +
+                "Ожидание Heartbeat — до 120 секунд. После проверки остановите и удалите клон и его файлы вручную. Продолжить?",
+                Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        }
+        await RunAsync("Проверка копии…", kind != RecoveryCheck.Boot, async ct =>
+        {
+            await Task.Run(async () =>
+            {
+                using var lease = DestinationStore.Acquire(copy.VmName);
+                await CheckAsync(copy, kind, dest, ct);
+            }, ct);
+            var result = RecoveryCheckResult.Read(copy.Folder, kind);
+            if (kind == RecoveryCheck.Boot)
+                MessageBox.Show(this, result?.Details + "\n\nПосле осмотра остановите и удалите клон вручную.",
+                    Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return result?.Details ?? "Проверка завершена";
+        });
+        FillList(copy.Folder);
     }
 
     /// <summary>Имя машины изменилось — пересчитываем целевую папку.</summary>
@@ -606,7 +750,8 @@ public sealed class RestoreForm : Form
     {
         if (_hostVhdPath.Length == 0) return;
 
-        var safe = string.IsNullOrWhiteSpace(vmName) ? "VM" : BackupEngine.SafeName(vmName);
+        var safe = BackupEngine.SafeName(vmName).TrimEnd('.', ' ');
+        if (safe.Length == 0) safe = "VM";
         _settingDest = true;
         try { _txtDest.Text = Path.Combine(_hostVhdPath, "HvRestore", safe); }
         finally { _settingDest = false; }
@@ -648,106 +793,51 @@ public sealed class RestoreForm : Form
         }
     }
 
+
     private async Task RestoreAsync()
     {
-        if (_busy) return;
-
-        var copy = SelectedCopy();
-        if (copy == null)
-        {
-            MessageBox.Show(this, "Выберите копию для восстановления.", "ГиперВ Резерв",
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
-        }
-
+        if (_busy || SelectedCopy() is not { } copy) return;
         var name = _txtName.Text.Trim();
-        if (name.Length == 0)
-        {
-            MessageBox.Show(this, "Укажите имя восстанавливаемой машины.", "ГиперВ Резерв",
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
-            _txtName.Focus();
-            return;
-        }
-
         var dest = _txtDest.Text.Trim();
-        if (dest.Length == 0)
+        if (name.Length == 0 || !Path.IsPathFullyQualified(dest))
         {
-            MessageBox.Show(this,
-                "Укажите папку, куда будет восстановлена машина.",
-                "ГиперВ Резерв", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            _txtDest.Focus();
+            MessageBox.Show(this, "Укажите имя машины и полный путь для восстановления.", Text);
             return;
         }
-
-        // Одна папка на машину: внутри неё программа сама разложит диски и конфигурацию.
-        var (vhdPath, vmPath) = RestoreEngine.SplitDestination(dest, copy.IsExport);
-        var options = new RestoreOptions
+        bool restored = false;
+        await RunAsync("Подготовка восстановления…", false, async ct =>
         {
-            VmName = name,
-            VhdPath = vhdPath,
-            VmPath = vmPath,
-            GenerateNewId = _chkNewId.Checked,
-            StartAfter = _chkStart.Checked
-        };
-
-        // Папка назначения должна быть свободна — иначе Hyper-V не сможет скопировать диски.
-        var free = RestoreEngine.UniqueFolder(dest);
-        if (!string.Equals(free, dest, StringComparison.OrdinalIgnoreCase))
+            dest = await Task.Run(() => RestoreEngine.UniqueFolder(Path.GetFullPath(dest)));
+            if (dest.StartsWith(Path.TrimEndingDirectorySeparator(copy.Folder) + Path.DirectorySeparatorChar,
+                    StringComparison.OrdinalIgnoreCase) || File.Exists(dest) ||
+                (Directory.Exists(dest) && Directory.EnumerateFileSystemEntries(dest).Any()))
+                throw new IOException("Выберите свободную папку вне исходной копии.");
+            var (vhdPath, vmPath) = RestoreEngine.SplitDestination(dest, copy.IsExport);
+            var options = new RestoreOptions
+            {
+                VmName = name, VhdPath = vhdPath, VmPath = vmPath,
+                GenerateNewId = _chkNewId.Checked, StartAfter = _chkStart.Checked
+            };
+            var plan = $"Восстановить «{copy.VmName}» за {copy.CreatedText}?\n{copy.Folder}\n\n" +
+                $"Новая машина — {name}\nПапка — {dest}\nОбъём — {copy.SizeText}\n" +
+                (options.GenerateNewId ? "Новый ID" : "Исходный ID") + " · " +
+                (options.StartAfter ? "Запустить с исходной сетью" : "Оставить выключенной") + "\n" +
+                (copy.HasManifest ? "Перед восстановлением будут сверены суммы SHA-256." : "Нет исходных сумм SHA-256.") +
+                (copy.IsExport ? "" : "\nДиски будут подключены по данным vm-info.json. Выбирайте только доверенные источники.");
+            if (MessageBox.Show(this, plan, Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2) != DialogResult.Yes) return "";
+            var result = await Task.Run(() => RestoreEngine.RestoreAsync(copy, options, Log, PostProgress, ct));
+            if (!result.Ok) throw new InvalidOperationException(result.Error);
+            restored = true;
+            AppLog.Info($"Восстановление завершено · {result.VmName} · {dest}");
+            return "Восстановлена машина «" + result.VmName + "»";
+        });
+        if (restored)
         {
-            Log("Папка занята — выбрана свободная: " + free);
-            dest = free;
-            (vhdPath, vmPath) = RestoreEngine.SplitDestination(dest, copy.IsExport);
-            options.VhdPath = vhdPath;
-            options.VmPath = vmPath;
-        }
-
-        _busy = true;
-        _cts = new CancellationTokenSource();
-        SetFieldsEnabled(false);
-        _btnRestore.Enabled = false;
-        _btnRestore.Text = "Восстановление…";
-        _pb.SetIndeterminate();
-        _lblPhase.Text = "Восстановление: подготовка";
-        _lblStatus.Text = "";
-
-        var result = new RestoreResult();
-        try
-        {
-            result = await RestoreEngine.RestoreAsync(copy, options,
-                msg => Log(msg), p => PostProgress(p), _cts.Token);
-        }
-        catch (Exception ex)
-        {
-            AppLog.Error("Ошибка восстановления: " + ex.Message);
-            result = new RestoreResult { Ok = false, Error = ex.Message };
-        }
-        finally
-        {
-            _cts?.Dispose();
-            _cts = null;
-            _busy = false;
-            _btnRestore.Enabled = true;
-            _btnRestore.Text = "Восстановить";
-            SetFieldsEnabled(true);
-        }
-
-        if (result.Ok)
-        {
-            _pb.SetProgress(1, 1);
-            _lblPhase.Text = "Восстановление завершено";
-            _lblStatus.Text = "Машина «" + result.VmName + "» восстановлена.";
-            AppLog.Info($"Восстановление завершено: машина «{result.VmName}».");
             DialogResult = DialogResult.OK;
             Close();
         }
-        else
-        {
-            _pb.Reset();
-            _lblPhase.Text = "Восстановление не удалось";
-            _lblStatus.Text = result.Error;
-            MessageBox.Show(this, result.Error, "ГиперВ Резерв",
-                MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        }
+        else FillList(copy.Folder);
     }
 
     private void Log(string message)
@@ -777,7 +867,7 @@ public sealed class RestoreForm : Form
 
     private void ApplyProgress(BackupProgress p)
     {
-        if (_closed) return;
+        if (_closed || !_busy) return;
         _lblPhase.Text = p.Phase;
         if (p.Indeterminate) _pb.SetIndeterminate();
         else _pb.SetProgress(p.Done, p.Total);
@@ -790,59 +880,6 @@ public sealed class RestoreForm : Form
         if (eta.Length > 0) parts.Add("осталось " + eta);
         if (volume.Length > 0) parts.Add(volume);
         _lblStatus.Text = string.Join(" · ", parts);
-    }
-
-    private void SetFieldsEnabled(bool enabled)
-    {
-        _lv.Enabled = enabled;
-        _txtName.Enabled = enabled;
-        _txtDest.Enabled = enabled;
-        _chkStart.Enabled = enabled;
-        _btnRefresh.Enabled = enabled;
-
-        var copy = SelectedCopy();
-        if (copy != null)
-        {
-            UpdateForCopy(copy);
-        }
-        else
-        {
-            _chkNewId.Enabled = enabled;
-        }
-
-        UpdateDeleteButtons();
-    }
-
-    // ─────────────────────────────── Вспомогательное ───────────────────────────────
-
-    /// <summary>
-    /// Маленький красный значок корзины (16×16) — удаление конкретной копии
-    /// прямо в её строке списка.
-    /// </summary>
-    private static Bitmap TrashIcon()
-    {
-        var bmp = new Bitmap(16, 16);
-        using (var g = Graphics.FromImage(bmp))
-        {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Color.Transparent);
-            Glyphs.Draw(g, "trash", new RectangleF(0, 0, 16, 16), Color.FromArgb(196, 43, 28));
-        }
-        return bmp;
-    }
-
-    private static TableLayoutPanel NewTable()
-    {
-        var table = new TableLayoutPanel
-        {
-            ColumnCount = 3,
-            AutoSize = false,
-            BackColor = Theme.Window
-        };
-        table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, LabelWidth));
-        table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, ValueWidth));
-        table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        return table;
     }
 
     /// <summary>Добавляет строку: подпись | значение | пояснение.</summary>
@@ -914,7 +951,9 @@ public sealed class RestoreForm : Form
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
-        if (!SkipHostPaths) _ = LoadHostPathsAsync();
+        if (SkipHostPaths) return;
+        _ = ReloadAsync();
+        if (_mode == RecoveryMode.Restore) _ = LoadHostPathsAsync();
     }
 
     /// <summary>Не опрашивать пути хоста (для предпросмотра оформления).</summary>
@@ -977,6 +1016,7 @@ public sealed class RestoreForm : Form
         });
 
         FillList(_copies[0].Folder);
+        if (_mode != RecoveryMode.Restore) return;
         _txtName.Text = "Win10-Test";
         _txtDest.Text = @"D:\HyperV\Virtual Hard Disks\HvRestore\Win10-Test";
         _lblStatus.Text = "Машина «Win10-Test» будет восстановлена в D:\\HyperV\\…\\Win10-Test.";
@@ -990,6 +1030,7 @@ public sealed class RestoreForm : Form
             var (ok, _, vhdPath, _) = await Task.Run(() => HyperV.GetHostPaths()).ConfigureAwait(true);
             if (!ok || vhdPath.Length == 0) return;
 
+            if (_closed || IsDisposed) return;
             _hostVhdPath = vhdPath;
             if (_destAuto) ApplyAutoDestination(_txtName.Text.Trim());
         }
