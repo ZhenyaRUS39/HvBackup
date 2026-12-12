@@ -22,6 +22,8 @@ public sealed class BackupScheduler : IDisposable
     /// <summary>Время следующего запуска по каждой ВМ (null — запусков не будет).</summary>
     private readonly Dictionary<string, DateTime?> _nextByVm = new(StringComparer.OrdinalIgnoreCase);
 
+    private readonly Dictionary<string, (int Minutes, DateTime? Last)> _intervals = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Машины, которым пора копироваться.</summary>
     public event Action<IReadOnlyList<string>>? Due;
 
@@ -49,14 +51,13 @@ public sealed class BackupScheduler : IDisposable
     public DateTime? NextRunFor(string vmName) =>
         _nextByVm.TryGetValue(vmName, out var value) ? value : null;
 
-    public void Start(Func<bool> isBusy)
+    public void Start()
     {
         Recalculate();
         _timer?.Dispose();
-        // Те же правила правит форма. Проверяем их в её потоке и сохраняем
-        // наступивший срок, пока предыдущая копия ещё выполняется.
+        // Новые задания попадают в очередь даже во время копирования или восстановления.
         _timer = new System.Windows.Forms.Timer { Interval = 5000 };
-        _timer.Tick += (_, _) => { if (!isBusy()) Tick(); };
+        _timer.Tick += (_, _) => Tick();
         _timer.Start();
     }
 
@@ -74,10 +75,24 @@ public sealed class BackupScheduler : IDisposable
     {
         var names = _settings.SelectedVms.ToList();
         foreach (var stale in _nextByVm.Keys.Where(k => !names.Contains(k, StringComparer.OrdinalIgnoreCase)).ToList())
+        {
             _nextByVm.Remove(stale);
+            _intervals.Remove(stale);
+        }
 
         foreach (var vm in names)
+        {
+            // Запись настроек другой ВМ не должна отодвигать ещё не выполненный интервал.
+            if (_settings.PerVmSettings(vm) is { Schedule: ScheduleKind.EveryMinutes } rule)
+            {
+                var signature = (rule.EveryMinutes, rule.LastRunUtc);
+                if (_intervals.TryGetValue(vm, out var previous) && previous == signature && _nextByVm.ContainsKey(vm))
+                    continue;
+                _intervals[vm] = signature;
+            }
+            else _intervals.Remove(vm);
             _nextByVm[vm] = ComputeNextFor(now, vm);
+        }
     }
 
     private void Tick()
@@ -90,6 +105,7 @@ public sealed class BackupScheduler : IDisposable
         {
             var rule = _settings.PerVmSettings(vm);
             if (rule != null) rule.LastRunUtc = now.ToUniversalTime();
+            if (rule?.Schedule == ScheduleKind.EveryMinutes) _intervals[vm] = (rule.EveryMinutes, rule.LastRunUtc);
             _nextByVm[vm] = ComputeNextFor(now, vm);
         }
         SettingsStore.Save(_settings);

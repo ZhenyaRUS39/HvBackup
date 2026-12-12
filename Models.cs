@@ -156,6 +156,8 @@ public sealed class AppSettings : ScheduleSettings
 
     /// <summary>Срок хранения файлов журнала в днях. 0 — хранить всё.</summary>
     public int LogRetentionDays { get; set; } = 30;
+    public bool NotifyProblems { get; set; } = true;
+    public string AlertUrlProtected { get; set; } = "";
 
     /// <summary>ВМ, включённые в автоматическое копирование.</summary>
     public List<string> SelectedVms { get; set; } = new();
@@ -210,6 +212,8 @@ public sealed class AppSettings : ScheduleSettings
 
         KeepLocalCopy = other.KeepLocalCopy;
         LogRetentionDays = other.LogRetentionDays;
+        NotifyProblems = other.NotifyProblems;
+        AlertUrlProtected = other.AlertUrlProtected;
         LastRunUtc = other.LastRunUtc;
 
         SelectedVms = new List<string>(other.SelectedVms ?? new List<string>());
@@ -221,9 +225,11 @@ public sealed class AppSettings : ScheduleSettings
     }
 
     /// <summary>Пароль сетевой папки (расшифрованный, для работы).</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
     public string NetworkPassword => Dpapi.Unprotect(NetworkPasswordProtected);
 
     /// <summary>Пароль FTP (расшифрованный, для работы).</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
     public string FtpPassword => Dpapi.Unprotect(FtpPasswordProtected);
 
     /// <summary>Сохранённое правило ВМ, если оно уже создано.</summary>
