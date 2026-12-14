@@ -137,12 +137,15 @@ public sealed class BackupEngine
         var result = new BackupResult();
         var work = "";
         var localComplete = false;
+        IDisposable? lease = null;
 
         // Параметры копирования берём из правила выбранной машины.
         _eff = _settings.ForVm(vmName);
 
         try
         {
+            lease = DestinationStore.Acquire(vmName);
+            ct.ThrowIfCancellationRequested();
             Phase("Получение сведений о виртуальной машине");
             var (okVms, vms, errVms) = await Task.Run(() => HyperV.ListVms());
             if (!okVms) throw new InvalidOperationException(errVms);
@@ -168,7 +171,6 @@ public sealed class BackupEngine
             else
                 await CheckpointModeAsync(vm, work, result, ct);
 
-            ct.ThrowIfCancellationRequested();
             localComplete = true;
             await CompleteCopyAsync(vm, result, ct);
         }
@@ -187,6 +189,12 @@ public sealed class BackupEngine
         }
         finally
         {
+            if (lease != null && !localComplete && !result.Cancelled && !result.Ok)
+            {
+                try { DestinationStore.Record(_eff, vmName, "disk", null, result.Error); }
+                catch (Exception ex) { _log("Не удалось обновить состояние копии: " + ex.Message); }
+            }
+            lease?.Dispose();
             result.Duration = _sw.Elapsed;
         }
         return result;
@@ -345,188 +353,271 @@ public sealed class BackupEngine
     internal async Task CompleteCopyAsync(VmInfo vm, BackupResult result, CancellationToken ct)
     {
         var work = result.Folder;
-        // ── Дополнительные хранилища: сетевая папка и FTP ──
-        var mirrored = await MirrorAsync(vm, work, ct);
-        ct.ThrowIfCancellationRequested();
-
-        var destinations = (_eff.NetworkEnabled ? 1 : 0) + (_eff.FtpEnabled ? 1 : 0);
-        if (mirrored != destinations)
+        try
         {
-            result.Error = $"ВМ «{vm.Name}»: отправлено в {mirrored} из {destinations} хранилищ. Локальная копия сохранена: {work}";
+            Phase("Создание списка контрольных сумм SHA-256");
+            if (!IsComplete(new DirectoryInfo(work), vm.Name))
+                throw new InvalidDataException("Копия не содержит полного описания или дисков ВМ.");
+            await CopySafety.WriteManifestAsync(work, ct);
+            DestinationStore.Begin(_eff, vm.Name, work);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            result.Error = $"Локальная копия сохранена в {work}. Подготовка к отправке не завершена: {ex.Message}";
+            _log(result.Error);
+            try { DestinationStore.Record(_eff, vm.Name, "disk", null, result.Error); }
+            catch (Exception error) { _log("Не удалось обновить состояние копии: " + error.Message); }
+            return;
+        }
+
+        var errors = new List<string>();
+        foreach (var kind in DestinationStore.Remotes(_eff))
+        {
+            var error = await SendAsync(vm.Name, kind, work, ct);
+            if (error.Length > 0) errors.Add(error);
+        }
+        ct.ThrowIfCancellationRequested();
+        if (errors.Count > 0)
+        {
+            result.Error = string.Join(" ", errors) + $" Локальная копия сохранена: {work}";
             _log(result.Error);
             return;
         }
-        if (!_eff.KeepLocalCopy && mirrored > 0)
-        {
-            Phase("Удаление локальной копии", indeterminate: false);
-            try
-            {
-                Directory.Delete(work, true);
-                _log($"Локальная копия удалена (копия есть в удалённых хранилищах).");
-            }
-            catch (Exception ex)
-            {
-                _log("Не удалось удалить локальную копию: " + ex.Message);
-            }
-        }
-
         result.Ok = true;
         _log($"Копия «{vm.Name}» готова ({ThrottledCopier.FormatBytes(result.Bytes)}).");
-        if (!Directory.Exists(work)) return;
-
-        try
-        {
-            result.RemovedOld = Rotate(Path.GetDirectoryName(result.Folder) ?? "", _eff.KeepCopies, vm.Name);
-            if (result.RemovedOld > 0) _log($"Удалено старых копий: {result.RemovedOld}.");
-        }
-        catch (Exception ex)
-        {
-            _log("Не удалось выполнить ротацию копий: " + ex.Message);
-        }
+        FinishLocal(vm.Name, result);
     }
 
-    /// <summary>Раскладывает готовую копию по дополнительным хранилищам. Возвращает число успешных.</summary>
-    private async Task<int> MirrorAsync(VmInfo vm, string work, CancellationToken ct)
+    internal void FinishLocal(string vm, BackupResult result)
     {
-        var success = 0;
-
-        if (_eff.NetworkEnabled)
+        var work = result.Folder;
+        var parent = Path.GetDirectoryName(work)!;
+        try
         {
-            var vmRemote = Path.Combine(_eff.NetworkPath, SafeName(vm.Name));
-            var dest = Path.Combine(vmRemote, Path.GetFileName(work));
-
-            Phase("Копирование в сетевую папку", indeterminate: false);
-            var (okConn, errConn) = NetworkShare.Connect(_eff.NetworkPath, _eff.NetworkUser, _eff.NetworkPassword);
-            if (!okConn)
+            if (DestinationStore.IsPending(vm, work)) return;
+            if (!_eff.KeepLocalCopy && DestinationStore.Remotes(_eff).Any() && !CopySafety.IsPinned(work))
             {
-                _log("Сетевая папка недоступна: " + errConn);
+                Phase("Удаление локальной копии", indeterminate: false);
+                Directory.Delete(work, true);
+                _log("Локальная копия удалена после отправки во все хранилища.");
             }
             else
             {
-                try
-                {
-                    var files = Directory.GetFiles(work, "*", SearchOption.AllDirectories);
-                    var bytes = files.Sum(f => new FileInfo(f).Length);
-                    _progressTotal = bytes;
-                    _progressDone = 0;
-
-                    await NetworkShare.MirrorAsync(work, dest, LimitBytes,
-                        new MirrorProgress(this, "Копирование в сетевую папку", bytes), ct);
-                    _log($"Скопировано в сетевую папку: {dest}");
-                    success++;
-
-                    var removed = NetworkShare.Rotate(vmRemote, _eff.KeepCopies, vm.Name);
-                    if (removed > 0) _log($"В сетевой папке удалено старых копий: {removed}.");
-                }
-                catch (OperationCanceledException) { throw; }
-                catch (Exception ex)
-                {
-                    _log("Ошибка копирования в сетевую папку: " + ex.Message);
-                }
-                finally
-                {
-                    NetworkShare.Disconnect(_eff.NetworkPath);
-                }
+                result.RemovedOld = Rotate(parent, _eff.KeepCopies, vm, Path.GetFileName(work));
+                if (result.RemovedOld > 0) _log($"Удалено старых копий: {result.RemovedOld}.");
             }
+            DestinationStore.Record(_eff, vm, "disk", DestinationStore.Scan(parent, vm));
         }
-
-        if (_eff.FtpEnabled)
+        catch (Exception ex)
         {
-            var remoteBase = CombineRemote(_eff.FtpRemoteDir, SafeName(vm.Name));
-            var remoteCopy = CombineRemote(remoteBase, Path.GetFileName(work));
+            _log("Не удалось завершить ротацию локальных копий: " + ex.Message);
+        }
+    }
 
-            Phase("Отправка на FTP-сервер", indeterminate: false);
+    // Этот же метод используется для отдельного повтора. В нём нет вызовов Hyper-V.
+    internal async Task<string> SendAsync(string vm, string kind, string work, CancellationToken ct)
+    {
+        var phase = kind == "nas" ? "Копирование в сетевую папку" : "Отправка на FTP";
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            _progressTotal = DirectorySize(work);
+            _progressDone = 0;
+            Phase(phase, indeterminate: false);
+            if (kind == "nas") await SendNetworkAsync(vm, work, ct);
+            else if (kind == "ftp") await SendFtpAsync(vm, work, ct);
+            else throw new ArgumentException("Неизвестное хранилище.");
+            return "";
+        }
+        catch (Exception ex)
+        {
+            var error = $"{phase}: {(ex is OperationCanceledException ? "отменено" : ex.Message)}";
+            DestinationStore.Record(_eff, vm, kind, null, error, work);
+            _log(error);
+            if (ex is OperationCanceledException) throw;
+            return error;
+        }
+    }
+
+    private static void ConnectShare(AppSettings eff)
+    {
+        var (ok, error) = NetworkShare.Connect(eff.NetworkPath, eff.NetworkUser, eff.NetworkPassword);
+        if (!ok) throw new IOException(error);
+    }
+
+    private async Task SendNetworkAsync(string vm, string work, CancellationToken ct)
+    {
+        var folder = Path.Combine(_eff.NetworkPath, SafeName(vm));
+        var dest = Path.Combine(folder, Path.GetFileName(work));
+        if (SamePath(dest, work))
+            throw new IOException("Сетевая и локальная папки совпадают.");
+        ConnectShare(_eff);
+        try
+        {
+            if (Directory.Exists(dest))
+            {
+                // Переименование могло пройти непосредственно перед остановкой программы.
+                var expected = DestinationStore.Digest(work);
+                // Если UNC — альтернативный путь к тому же локальному каталогу,
+                // эксклюзивное открытие не позволит принять его за вторую копию.
+                using (File.Open(Path.Combine(work, CopySafety.ManifestFile), FileMode.Open, FileAccess.Read, FileShare.None))
+                {
+                    if (!IsComplete(new DirectoryInfo(dest), vm) || DestinationStore.Digest(dest) != expected)
+                        throw new IOException("В сетевой папке уже есть другая копия с таким именем.");
+                }
+                await CopySafety.VerifyManifestAsync(dest, ct);
+            }
+            else
+                await NetworkShare.MirrorAsync(work, dest, LimitBytes,
+                    new MirrorProgress(this, "Копирование в сетевую папку", _progressTotal), ct);
+
+            _log($"Скопировано в сетевую папку: {dest}");
+            var removed = Rotate(folder, _eff.KeepCopies, vm, Path.GetFileName(work));
+            if (removed > 0) _log($"В сетевой папке удалено старых копий: {removed}.");
+            DestinationStore.Record(_eff, vm, "nas", DestinationStore.Scan(folder, vm), sentFolder: work);
+        }
+        finally { NetworkShare.Disconnect(_eff.NetworkPath); }
+    }
+
+    private async Task SendFtpAsync(string vm, string work, CancellationToken ct)
+    {
+        var root = FtpVmPath(_eff, vm);
+        var name = Path.GetFileName(work);
+        var remote = CombineRemote(root, name);
+        using var ftp = FtpClient.FromSettings(_eff);
+        await ftp.ConnectAsync();
+        await ftp.EnsureDirectoryAsync(root);
+        ct.ThrowIfCancellationRequested();
+        if ((await ftp.ListAsync(root)).Any(e => e.Name == name))
+        {
+            Phase("Сверка SHA-256 ранее загруженной копии на FTP");
+            await CopySafety.VerifyFtpAsync(ftp, work, remote, ct);
+            _log("FTP: копия уже загружена, повторная передача не требуется.");
+        }
+        else
+            await UploadFtpAsync(ftp, work, remote, ct);
+
+        var copies = await FtpCopiesAsync(ftp, root, vm, ct);
+        if (!copies.Any(c => c.Name == name))
+            throw new IOException("FTP не подтвердил наличие полной копии.");
+        foreach (var old in copies.Skip(Math.Max(1, _eff.KeepCopies)).ToList())
+        {
+            ct.ThrowIfCancellationRequested();
+            if (old.Pinned || old.Name == name) continue;
             try
             {
-                var files = Directory.GetFiles(work, "*", SearchOption.AllDirectories);
-                var bytes = files.Sum(f => new FileInfo(f).Length);
-                _progressTotal = bytes;
-                _progressDone = 0;
-
-                using var ftp = new FtpClient(
-                    _eff.FtpHost, _eff.FtpPort, _eff.FtpUser, _eff.FtpPassword,
-                    _eff.FtpTlsMode == 1, _eff.FtpTlsMode == 2)
-                {
-                    Passive = _eff.FtpPassive,
-                    SkipCertificateValidation = _eff.FtpSkipCertificateValidation
-                };
-
-                await ftp.ConnectAsync();
-                _log($"FTP: подключение к {_eff.FtpHost}:{_eff.FtpPort} установлено.");
-                var partial = remoteCopy + ".partial-" + Guid.NewGuid().ToString("N");
-                await ftp.EnsureDirectoryAsync(partial);
-                try
-                {
-                    foreach (var file in files)
-                    {
-                        ct.ThrowIfCancellationRequested();
-                        var relative = Path.GetRelativePath(work, file).Replace('\\', '/');
-                        var remoteFile = CombineRemote(partial, relative);
-                        var remoteDir = remoteFile[..remoteFile.LastIndexOf('/')];
-                        await ftp.EnsureDirectoryAsync(remoteDir);
-                        await ftp.UploadFileAsync(file, remoteFile, LimitBytes,
-                            new FtpProgress(this, "Отправка на FTP-сервер", bytes), ct);
-                        _log($"FTP: загружен {relative} ({ThrottledCopier.FormatBytes(new FileInfo(file).Length)}).");
-                    }
-                    ct.ThrowIfCancellationRequested();
-                    await ftp.RenameAsync(partial, remoteCopy);
-                }
-                catch
-                {
-                    try { await ftp.DeleteDirectoryAsync(partial); }
-                    catch (Exception ex) { _log($"FTP: не удалось удалить незавершённую копию {partial}: {ex.Message}"); }
-                    throw;
-                }
-
-                _log($"Копия загружена на FTP: {remoteCopy}");
-                success++;
-
-                // Ротация на FTP: удаляем самые старые копии этой ВМ.
-                try
-                {
-                    var entries = await ftp.ListAsync(remoteBase);
-                    var copies = new List<string>();
-                    foreach (var entry in entries.Where(e => e.IsDirectory && IsRotationCandidate(e.Name)))
-                    {
-                        var folder = CombineRemote(remoteBase, entry.Name);
-                        var contents = await ftp.ListAsync(folder);
-                        if (!contents.Any(e => !e.IsDirectory && e.Name == "vm-info.json" && e.Size <= MaxMetadataBytes) ||
-                            !contents.Any(e => e.IsDirectory && e.Name is not ("." or ".."))) continue;
-                        var metadata = ReadMetadata(await ftp.ReadMetadataAsync(CombineRemote(folder, "vm-info.json")), vm.Name);
-                        if (metadata == null) continue;
-                        if (metadata.Disks != null)
-                        {
-                            if (!contents.Any(e => e.IsDirectory && e.Name == "Disks")) continue;
-                            var remoteDisks = await ftp.ListAsync(CombineRemote(folder, "Disks"));
-                            if (!metadata.DisksMatch(remoteDisks.Where(e => !e.IsDirectory).Select(e => (e.Name, e.Size)))) continue;
-                        }
-                        copies.Add(entry.Name);
-                    }
-                    var removed = 0;
-                    foreach (var old in copies.OrderDescending(StringComparer.Ordinal).Skip(Math.Max(1, _eff.KeepCopies)))
-                    {
-                        try
-                        {
-                            await ftp.DeleteDirectoryAsync(CombineRemote(remoteBase, old));
-                            removed++;
-                        }
-                        catch (Exception ex) { _log($"FTP: не удалось удалить старую копию {old}: {ex.Message}"); }
-                    }
-                    if (removed > 0) _log($"На FTP удалено старых копий: {removed}.");
-                }
-                catch (Exception ex)
-                {
-                    _log("FTP: не удалось выполнить ротацию: " + ex.Message);
-                }
+                await ftp.DeleteDirectoryAsync(CombineRemote(root, old.Name), backupRoot: true);
+                copies.Remove(old);
+                _log($"FTP: удалена старая копия {old.Name}.");
             }
-            catch (OperationCanceledException) { throw; }
-            catch (Exception ex)
-            {
-                _log("Ошибка отправки на FTP: " + ex.Message);
-            }
+            catch (Exception ex) { _log($"FTP: не удалось удалить старую копию {old.Name}: {ex.Message}"); }
         }
+        DestinationStore.Record(_eff, vm, "ftp", copies.Select(c => c.Name), sentFolder: work);
+    }
 
-        return success;
+    private async Task UploadFtpAsync(FtpClient ftp, string work, string remote, CancellationToken ct)
+    {
+        var partial = remote + ".partial-" + Guid.NewGuid().ToString("N");
+        var progress = new FtpProgress(this, "Отправка на FTP", _progressTotal);
+        await ftp.EnsureDirectoryAsync(partial);
+        try
+        {
+            foreach (var (relative, file) in CopySafety.Inventory(work, ct))
+            {
+                ct.ThrowIfCancellationRequested();
+                var remoteFile = CombineRemote(partial, relative);
+                await ftp.EnsureDirectoryAsync(remoteFile[..remoteFile.LastIndexOf('/')]);
+                await ftp.UploadFileAsync(file.FullName, remoteFile, LimitBytes, progress, ct);
+                progress.Base += file.Length;
+                _log($"FTP: загружен {relative} ({ThrottledCopier.FormatBytes(file.Length)}).");
+            }
+            ct.ThrowIfCancellationRequested();
+            // До публикации и ротации прочитать содержимое обратно, не создавая локальный дубликат.
+            Phase("Сверка SHA-256 на FTP");
+            await CopySafety.VerifyFtpAsync(ftp, work, partial, ct);
+            ct.ThrowIfCancellationRequested();
+            await ftp.RenameAsync(partial, remote);
+            _log($"Копия загружена на FTP: {remote}");
+        }
+        catch
+        {
+            try { await ftp.DeleteDirectoryAsync(partial, backupRoot: true); }
+            catch (Exception ex) { _log($"FTP: не удалось удалить незавершённую копию {partial}: {ex.Message}"); }
+            throw;
+        }
+    }
+
+    internal static async Task<string[]> ScanRemoteAsync(AppSettings eff, string vm, string kind, CancellationToken ct)
+    {
+        if (kind == "nas")
+        {
+            ConnectShare(eff);
+            try { return DestinationStore.Scan(Path.Combine(eff.NetworkPath, SafeName(vm)), vm); }
+            finally { NetworkShare.Disconnect(eff.NetworkPath); }
+        }
+        using var ftp = FtpClient.FromSettings(eff);
+        await ftp.ConnectAsync();
+        var copies = await FtpCopiesAsync(ftp, FtpVmPath(eff, vm), vm, ct);
+        return copies.Select(c => c.Name).ToArray();
+    }
+
+    internal static string FtpVmPath(AppSettings eff, string vmName) =>
+        CombineRemote(eff.FtpRemoteDir, SafeName(vmName));
+
+    internal static async Task<List<(string Name, bool Pinned)>> FtpCopiesAsync(
+        FtpClient ftp, string remoteBase, string vmName, CancellationToken ct)
+    {
+        var entries = await ftp.ListAsync(remoteBase);
+        var copies = new List<(string Name, bool Pinned)>();
+        foreach (var entry in entries.Where(e => e.IsDirectory && IsRotationCandidate(e.Name))
+                     .OrderByDescending(e => e.Name, StringComparer.Ordinal))
+        {
+            ct.ThrowIfCancellationRequested();
+            var folder = CombineRemote(remoteBase, entry.Name);
+            var contents = await ftp.BackupEntriesAsync(folder);
+            if (!contents.Any(e => !e.IsDirectory && e.Name == "vm-info.json" && e.Size <= MaxMetadataBytes) ||
+                !contents.Any(e => e.IsDirectory && e.Name is not ("." or ".."))) continue;
+            var metadata = ReadMetadata(await ftp.ReadMetadataAsync(CombineRemote(folder, "vm-info.json")), vmName);
+            if (metadata == null) continue;
+            if (metadata.Disks != null)
+            {
+                if (!contents.Any(e => e.IsDirectory && e.Name == "Disks")) continue;
+                var disks = await ftp.ListAsync(CombineRemote(folder, "Disks"));
+                if (!metadata.DisksMatch(disks.Where(e => !e.IsDirectory).Select(e => (e.Name, e.Size)))) continue;
+            }
+            else if (!await FtpExportCompleteAsync(ftp, folder, contents, metadata, ct)) continue;
+            var pin = contents.FirstOrDefault(e => e.Name == CopySafety.PinFile);
+            var pinned = pin != null && (pin.IsDirectory || pin.Size > 4096 ||
+                CopySafety.PinIsActive(await ftp.ReadMetadataAsync(CombineRemote(folder, CopySafety.PinFile), 4096)));
+            copies.Add((entry.Name, pinned));
+        }
+        return copies;
+    }
+
+    private static bool IsConfig(string name) => Path.GetExtension(name).ToLowerInvariant() is ".vmcx" or ".xml";
+    private static bool IsVirtualDisk(string name) => Path.GetExtension(name).ToLowerInvariant() is ".vhd" or ".vhdx" or ".avhd" or ".avhdx" or ".vhds";
+
+    private static async Task<bool> FtpExportCompleteAsync(FtpClient ftp, string folder, List<FtpEntry> contents,
+        BackupMetadata meta, CancellationToken ct)
+    {
+        async Task<bool> Check(string root, List<FtpEntry> dirs)
+        {
+            if (!dirs.Any(d => d.IsDirectory && d.Name == "Virtual Machines") ||
+                !dirs.Any(d => d.IsDirectory && d.Name == "Virtual Hard Disks")) return false;
+            var config = await ftp.ListAsync(CombineRemote(root, "Virtual Machines"));
+            if (!config.Any(e => !e.IsDirectory && e.Size > 0 && IsConfig(e.Name))) return false;
+            var disks = await ftp.ListAsync(CombineRemote(root, "Virtual Hard Disks"));
+            return disks.Count(e => !e.IsDirectory && e.Size > 0 && IsVirtualDisk(e.Name)) >= meta.RequiredDisks;
+        }
+        if (await Check(folder, contents)) return true;
+        foreach (var sub in contents.Where(d => d.IsDirectory && d.Name is not ("." or ".." or "Virtual Machines" or "Virtual Hard Disks" or "Snapshots")))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (sub.Name.IndexOfAny(['/', '\\', '\r', '\n']) >= 0) continue;
+            var nested = CombineRemote(folder, sub.Name);
+            if (await Check(nested, await ftp.ListAsync(nested))) return true;
+        }
+        return false;
     }
 
     private static string CombineRemote(string a, string b) =>
@@ -541,8 +632,9 @@ public sealed class BackupEngine
     // Восстановление допускает переименованные копии, автоматическое удаление — только штатные имена.
     private const int MaxMetadataBytes = 1024 * 1024;
     private sealed record BackupDisk(string File, long SizeBytes);
-    private sealed record BackupMetadata(string VmName, string Mode, BackupDisk[]? Disks)
+    private sealed record BackupMetadata(string VmName, string Mode, BackupDisk[]? Disks, string[]? SourceDiskPaths)
     {
+        public int RequiredDisks => Math.Max(1, SourceDiskPaths?.Length ?? 0);
         public bool DisksMatch(IEnumerable<(string Name, long Size)> files)
         {
             var sizes = files.ToDictionary(f => f.Name, f => f.Size, StringComparer.OrdinalIgnoreCase);
@@ -566,14 +658,28 @@ public sealed class BackupEngine
         catch (JsonException) { return null; }
     }
 
-    private static bool IsComplete(DirectoryInfo folder, string vmName)
+    internal static bool IsComplete(DirectoryInfo folder, string vmName)
     {
         if (!IsRotationCandidate(folder.Name) || folder.Attributes.HasFlag(FileAttributes.ReparsePoint)) return false;
         var info = new FileInfo(Path.Combine(folder.FullName, "vm-info.json"));
         if (!info.Exists || info.Length > MaxMetadataBytes || info.Attributes.HasFlag(FileAttributes.ReparsePoint)) return false;
         var meta = ReadMetadata(File.ReadAllText(info.FullName), vmName);
         if (meta == null) return false;
-        if (meta.Disks == null) return folder.EnumerateDirectories().Any();
+        if (meta.Disks == null)
+        {
+            foreach (var root in folder.EnumerateDirectories().Prepend(folder))
+            {
+                if (root.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
+                var config = new DirectoryInfo(Path.Combine(root.FullName, "Virtual Machines"));
+                var drives = new DirectoryInfo(Path.Combine(root.FullName, "Virtual Hard Disks"));
+                if (!config.Exists || !drives.Exists || config.Attributes.HasFlag(FileAttributes.ReparsePoint) ||
+                    drives.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
+                if (config.EnumerateFiles().Any(x => IsConfig(x.Name) && !x.Attributes.HasFlag(FileAttributes.ReparsePoint) && x.Length > 0) &&
+                    drives.EnumerateFiles().Count(x => IsVirtualDisk(x.Name) && !x.Attributes.HasFlag(FileAttributes.ReparsePoint) && x.Length > 0) >= meta.RequiredDisks)
+                    return true;
+            }
+            return false;
+        }
         var disks = new DirectoryInfo(Path.Combine(folder.FullName, "Disks"));
         return disks.Exists && !disks.Attributes.HasFlag(FileAttributes.ReparsePoint) &&
             meta.DisksMatch(disks.EnumerateFiles().Select(f => (f.Name, f.Length)));
@@ -618,6 +724,7 @@ public sealed class BackupEngine
 
     private sealed class FtpProgress : IProgress<long>
     {
+        public long Base;
         private readonly BackupEngine _engine;
         private readonly string _phase;
         private readonly long _total;
@@ -632,6 +739,7 @@ public sealed class BackupEngine
 
         public void Report(long sent)
         {
+            sent += Base;
             var speed = _sw.Elapsed.TotalSeconds > 0.3 ? sent / _sw.Elapsed.TotalSeconds : 0;
             _engine._progress(new BackupProgress
             {
@@ -957,7 +1065,7 @@ public sealed class BackupEngine
     }
 
     /// <summary>Удаляет старые копии, оставляя keep последних.</summary>
-    public static int Rotate(string vmFolder, int keep, string vmName)
+    public static int Rotate(string vmFolder, int keep, string vmName, string? preserve = null)
     {
         if (!Directory.Exists(vmFolder)) return 0;
         keep = Math.Max(1, keep);
@@ -969,6 +1077,8 @@ public sealed class BackupEngine
         {
             try
             {
+                if (d.Name == preserve || CopySafety.IsPinned(d.FullName) ||
+                    DestinationStore.IsPending(vmName, d.FullName)) continue;
                 d.Delete(true);
                 removed++;
             }

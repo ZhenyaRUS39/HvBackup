@@ -43,7 +43,7 @@ jobs:
         shell: pwsh
         run: |
           # --preview рисует окно программы в PNG на демо-данных.
-          # 01 и 02 — настоящие снимки, их не трогаем.
+          # Снимки WebView2 и MCP сохраняются отдельно.
           New-Item -ItemType Directory -Force -Path docs\screenshots | Out-Null
           $dll = ".\bin\Release\net8.0-windows\HvBackup.dll"
           dotnet $dll --preview "docs\screenshots\03-nastroyki.png" --settings
@@ -55,7 +55,7 @@ jobs:
         if: startsWith(github.ref, 'refs/heads/')
         shell: pwsh
         run: |
-          # Скриншоты 01 и 02 — настоящие снимки, не трогаем.
+          # Обновляем только окна WinForms.
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add docs/screenshots/03-nastroyki.png docs/screenshots/04-vosstanovlenie.png docs/screenshots/05-raspisanie.png
@@ -72,11 +72,18 @@ jobs:
           name: screenshots
           path: docs/screenshots/*.png
 
-      - name: Отчёт
-        run: Get-ChildItem .\bin\Release\net8.0-windows\HvBackup.exe | Select-Object Name,Length
+      - name: Собрать приложение Windows x64 и автономное демо
+        shell: pwsh
+        run: |
+          dotnet publish HvBackup.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o out/publish
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath Ui/Workspace.html -Destination out/publish/HvBackup.html
 
       - name: Артефакт
         uses: actions/upload-artifact@v4
         with:
           name: HvBackup-win-x64
-          path: bin/Release/net8.0-windows/HvBackup.exe
+          path: |
+            out/publish/HvBackup.exe
+            out/publish/HvBackup.html
+          if-no-files-found: error

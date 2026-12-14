@@ -12,9 +12,11 @@ public static class SelfTest
 
     public static int Run()
     {
+        using var destinationScope = DestinationStore.UseTestDirectory();
         _failed = 0;
         _passed = 0;
 
+        WorkspaceTests.Run((name, ok) => Check(name, ok));
         TestThrottledCopy();
         TestUnlimitedCopy();
         TestRotation();
@@ -31,6 +33,8 @@ public static class SelfTest
         TestDpapi();
         TestFtpParsing();
         TestFtpLoopback();
+        DestinationTests.Run((name, ok) => Check(name, ok));
+        RecoveryTests.Run((name, ok) => Check(name, ok));
         TestNetworkPaths();
         TestScheduleText();
         TestVmSizeText();
@@ -176,6 +180,8 @@ public static class SelfTest
         var folder = Path.Combine(root, name);
         var checkpoint = mode == CopyMode.CheckpointThrottled;
         var diskDir = Directory.CreateDirectory(Path.Combine(folder, checkpoint ? "Disks" : "Virtual Hard Disks"));
+        if (!checkpoint)
+            File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(folder, "Virtual Machines")).FullName, "VM.vmcx"), "config");
         var diskPath = Path.Combine(diskDir.FullName, "VM.vhdx");
         File.WriteAllText(diskPath, name);
         var disks = checkpoint ? new[] { new { file = "VM.vhdx", sizeBytes = new FileInfo(diskPath).Length } } : null;
@@ -194,6 +200,8 @@ public static class SelfTest
         File.WriteAllText(Path.Combine(broken.FullName, "VM.vhdx"), "partial");
         File.WriteAllText(Path.Combine(broken.Parent!.FullName, "vm-info.json"),
             """{"vmName":"VM","mode":"CheckpointThrottled","disks":[{"file":"VM.vhdx","sizeBytes":512}]}""");
+        var interrupted = Directory.CreateDirectory(Path.Combine(root, "2027-01-06_00-00-00", "VM"));
+        File.WriteAllText(Path.Combine(interrupted.Parent!.FullName, "vm-info.json"), """{"vmName":"VM","mode":"HotExport"}""");
         var incomplete = Directory.CreateDirectory(Path.Combine(root, "2027-01-03_00-00-00"));
         File.WriteAllText(Path.Combine(incomplete.FullName, "vm-info.json"), """{"vmName":"VM"}""");
     }
@@ -209,6 +217,7 @@ public static class SelfTest
             && Directory.Exists(Path.Combine(root, "2027-01-03_00-00-00"))
             && Directory.Exists(Path.Combine(root, "2027-01-04_00-00-00"))
             && Directory.Exists(Path.Combine(root, "2027-01-05_00-00-00"))
+            && Directory.Exists(Path.Combine(root, "2027-01-06_00-00-00"))
             && Directory.Exists(Path.Combine(root, "2025-01-01_00-00-00-архив"))
             && File.Exists(Path.Combine(root, "2027-01-02_00-00-00"));
     }
@@ -396,7 +405,7 @@ public static class SelfTest
         var (ok2, err2) = Ps.CheckSyntax(script2);
         Check("restore.ps1 для двух дисков синтаксически корректен", ok2, err2);
         Check("дополнительный диск подключается через Add-VMHardDiskDrive",
-            script2.Contains("Add-VMHardDiskDrive") && script2.Contains("Data.vhdx"));
+            script2.Contains("Add-VMHardDiskDrive") && script2.Contains("Data.vhdx") && script2.Contains("$extra += @"));
 
         var readme = RestoreScript.BuildReadme("Тест-ВМ", "25.11.2026 21:00", "Production", specs, "Win10.avhdx");
         Check("README содержит инструкцию", readme.Contains("restore.ps1"));
@@ -1082,11 +1091,11 @@ public static class SelfTest
         Check("импорт переименовывает машину при необходимости", PsScripts.ImportVm.Contains("Rename-VM"));
 
         var (okRun, errRun) = Ps.CheckSyntax(PsScripts.RunRestoreScript);
-        Check("сценарий запуска restore.ps1 синтаксически корректен", okRun, errRun);
+        Check("встроенный сценарий восстановления синтаксически корректен", okRun, errRun);
         Check("проверяется, занято ли имя машины", PsScripts.RunRestoreScript.Contains("уже существует"));
-        Check("созданная машина находится среди ВМ", PsScripts.RunRestoreScript.Contains("$before -notcontains"));
-        Check("созданная машина переименовывается", PsScripts.RunRestoreScript.Contains("Rename-VM"));
-        Check("учитывается ключ -VmName", PsScripts.RunRestoreScript.Contains("VmName"));
+        Check("проверяется уникальный ID новой машины", PsScripts.RunRestoreScript.Contains("@($before.Id) -contains $vm.Id"));
+        Check("сценарий из внешней копии не исполняется", !PsScripts.RunRestoreScript.Contains("& $script") && PsScripts.RunRestoreScript.Contains("New-VM @params"));
+        Check("учитывается ключ -VmName", PsScripts.RunRestoreScript.Contains("$plan.vmName"));
 
         var (okPaths, errPaths) = Ps.CheckSyntax(PsScripts.GetHostPaths);
         Check("сценарий получения путей хоста синтаксически корректен", okPaths, errPaths);
@@ -1104,7 +1113,7 @@ public static class SelfTest
             "Тест-ВМ.vhdx", "2026-11-27 22:14:03", "контрольная точка");
 
         Check("скрипт принимает ключ -VmName", script.Contains("[string]$VmName = ''"));
-        Check("имя из ключа подставляется", script.Contains("if ($VmName) { $vmName = $VmName }"));
+        Check("имя из ключа не перезаписывается", script.Contains("if (-not $VmName) { $VmName = 'Тест-ВМ' }"));
 
         var (ok, err) = Ps.CheckSyntax(script);
         Check("скрипт с ключом -VmName синтаксически корректен", ok, err);

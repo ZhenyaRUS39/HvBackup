@@ -9,6 +9,8 @@ public sealed class SettingsForm : Form
     private readonly AppSettings _settings;
 
     // Основное
+    private CheckBox _notify = null!;
+    private ModernTextBox _webhook = null!;
     private NumericUpDown _numLogDays = null!;
     private CheckBox _chkTray = null!;
     private CheckBox _chkAutoStart = null!;
@@ -120,6 +122,16 @@ public sealed class SettingsForm : Form
 
         _chkAutoStart = new CheckBox { Text = "Запускать программу при входе в Windows", AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(0, 4, 0, 4) };
         AddRow(table, "", _chkAutoStart);
+
+        _notify = new CheckBox { Text = "Уведомлять в Windows о сбоях, пропусках и восстановлении", AutoSize = true, Dock = DockStyle.Fill };
+        AddRow(table, "", _notify);
+        _webhook = new ModernTextBox { Dock = DockStyle.Fill, UseSystemPasswordChar = true };
+        AddRow(table, "Webhook (HTTPS)", _webhook);
+        AddRow(table, "", new Label
+        {
+            Dock = DockStyle.Fill, ForeColor = Theme.TextSecondary,
+            Text = "Необязательно. На этот адрес будут отправляться имя ВМ, время и состояние. Оставьте поле пустым, чтобы отключить отправку."
+        }, 50);
 
         AddRow(table, "", new Label
         {
@@ -519,6 +531,8 @@ public sealed class SettingsForm : Form
     private void LoadValues()
     {
         _numLogDays.Value = Math.Clamp(_settings.LogRetentionDays, 0, 3650);
+        _notify.Checked = _settings.NotifyProblems;
+        _webhook.Text = Dpapi.Unprotect(_settings.AlertUrlProtected);
         _chkTray.Checked = _settings.MinimizeToTray;
         _chkAutoStart.Checked = _settings.AutoStart;
 
@@ -540,6 +554,14 @@ public sealed class SettingsForm : Form
 
     private void ApplyValues()
     {
+        var url = _webhook.Text.Trim();
+        if (url.Length != 0 && !WorkspaceAlerts.Valid(url))
+        {
+            MessageBox.Show(this, "Укажите адрес HTTPS без имени пользователя и пароля или очистите поле.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        _settings.NotifyProblems = _notify.Checked;
+        _settings.AlertUrlProtected = Dpapi.Protect(url);
         _settings.LogRetentionDays = (int)_numLogDays.Value;
         _settings.MinimizeToTray = _chkTray.Checked;
         _settings.AutoStart = _chkAutoStart.Checked;
@@ -557,10 +579,13 @@ public sealed class SettingsForm : Form
 
         _settings.McpEnabled = _chkMcp.Checked;
         _settings.McpPort = (int)_numMcpPort.Value;
+        DialogResult = DialogResult.OK;
     }
 
     private void ResetToDefaults()
     {
+        _notify.Checked = true;
+        _webhook.Text = "";
         _numLogDays.Value = 30;
         _chkTray.Checked = true;
         _chkAutoStart.Checked = false;

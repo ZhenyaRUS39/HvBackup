@@ -17,6 +17,7 @@ internal sealed class MiniFtpServer : IAsyncDisposable
     public int Port { get; }
     public string Root { get; }
     public string? RejectUploadName { get; set; }
+    public bool HideDotFiles { get; set; }
 
     public MiniFtpServer(string root)
     {
@@ -221,7 +222,7 @@ internal sealed class MiniFtpServer : IAsyncDisposable
         return client.GetStream();
     }
 
-    private static string BuildListing(string localPath, bool mlsd)
+    private string BuildListing(string localPath, bool mlsd)
     {
         var sb = new StringBuilder();
         if (!Directory.Exists(localPath)) return "";
@@ -234,6 +235,7 @@ internal sealed class MiniFtpServer : IAsyncDisposable
         foreach (var file in Directory.GetFiles(localPath).OrderBy(f => f))
         {
             var name = Path.GetFileName(file);
+            if (HideDotFiles && name.StartsWith('.')) continue;
             var size = new FileInfo(file).Length;
             if (mlsd) sb.AppendLine($"type=file;size={size};modify=20260101000000; {name}");
             else sb.AppendLine($"-rw-r--r-- 1 owner group {size} Jan  1 00:00 {name}");

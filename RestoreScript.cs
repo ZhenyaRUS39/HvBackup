@@ -49,8 +49,7 @@ public static class RestoreScript
         sb.AppendLine(")");
         sb.AppendLine();
         sb.AppendLine("$ErrorActionPreference = 'Stop'");
-        sb.AppendLine($"$vmName = '{Q(vmName)}'");
-        sb.AppendLine("if ($VmName) { $vmName = $VmName }");
+        sb.AppendLine($"if (-not $VmName) {{ $VmName = '{Q(vmName)}' }}");
         sb.AppendLine($"$generation = {generation}");
         sb.AppendLine($"$memory = {memoryStartupBytes}");
         sb.AppendLine($"$cpu = {processorCount}");
@@ -82,7 +81,7 @@ public static class RestoreScript
         sb.AppendLine("    $c = Join-Path $dst $l.child");
         sb.AppendLine("    $p = Join-Path $dst $l.parent");
         sb.AppendLine("    try { Set-VHD -Path $c -ParentPath $p -ErrorAction Stop; Write-Host (\"  цепочка: \" + $l.child + \" -> \" + $l.parent) -ForegroundColor DarkGray }");
-        sb.AppendLine("    catch { Write-Warning (\"Не удалось связать \" + $l.child + \" с \" + $l.parent + \": \" + $_.Exception.Message) }");
+        sb.AppendLine("    catch { throw (\"Не удалось связать \" + $l.child + \" с \" + $l.parent + \": \" + $_.Exception.Message) }");
         sb.AppendLine("}");
         sb.AppendLine();
         sb.AppendLine("$attach = Join-Path $dst '" + Q(topDiskFile) + "'");
@@ -126,20 +125,22 @@ public static class RestoreScript
         {
             sb.AppendLine();
             sb.AppendLine("# Дополнительные диски виртуальной машины");
+            sb.AppendLine("$extra = @()");
             foreach (var d in extraTops)
-                sb.AppendLine($"$extra = @{{ file = '{Q(d.File)}'; controllerNumber = {d.ControllerNumber}; controllerLocation = {d.ControllerLocation}; controllerType = '{Q(d.ControllerType)}' }}");
+                sb.AppendLine($"$extra += @{{ file = '{Q(d.File)}'; controllerNumber = {d.ControllerNumber}; controllerLocation = {d.ControllerLocation}; controllerType = '{Q(d.ControllerType)}' }}");
             sb.AppendLine("foreach ($e in $extra) {");
             sb.AppendLine("    $p = Join-Path $dst $e.file");
-            sb.AppendLine("    if (-not (Test-Path $p)) { continue }");
+            sb.AppendLine("    if (-not (Test-Path -LiteralPath $p)) { throw 'Не найден дополнительный диск.' }");
             sb.AppendLine("    try {");
             sb.AppendLine("        Add-VMHardDiskDrive -VM $vm -ControllerType $e.controllerType -ControllerNumber $e.controllerNumber -ControllerLocation $e.controllerLocation -Path $p | Out-Null");
             sb.AppendLine("        Write-Host (\"  подключён диск \" + $e.file) -ForegroundColor DarkGray");
             sb.AppendLine("    } catch {");
-            sb.AppendLine("        Write-Warning (\"Не удалось подключить \" + $e.file + \": \" + $_.Exception.Message)");
+            sb.AppendLine("        throw (\"Не удалось подключить \" + $e.file + \": \" + $_.Exception.Message)");
             sb.AppendLine("    }");
             sb.AppendLine("}");
         }
 
+        sb.AppendLine($"if (@(Get-VMHardDiskDrive -VM $vm).Count -ne {extraTops.Count + 1}) {{ throw 'Не все диски подключены.' }}");
         sb.AppendLine("Write-Host (\"Машина \" + $vmName + \" создана.\") -ForegroundColor Green");
         sb.AppendLine("if ($Start) { Start-VM -VM $vm | Out-Null; Write-Host 'Машина запущена.' -ForegroundColor Green }");
         return sb.ToString();

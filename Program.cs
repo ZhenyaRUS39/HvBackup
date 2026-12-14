@@ -94,6 +94,9 @@ internal static class Program
         ApplicationConfiguration.Initialize();
         Ui.Theme.Init(args.Any(a => a.Equals("--dark", StringComparison.OrdinalIgnoreCase)));
 
+        if (Has(args, "--dashboard") || Has(args, "--timeline") || Has(args, "--map"))
+            return MainForm.RenderWorkspacePreview(path, Has(args, "--timeline") ? 1 : Has(args, "--map") ? 2 : 0);
+
         var settings = new AppSettings();
         if (args.Any(a => a.Equals("--settings", StringComparison.OrdinalIgnoreCase)))
         {

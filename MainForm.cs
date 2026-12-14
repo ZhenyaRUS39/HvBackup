@@ -6,7 +6,7 @@ using HvBackup.Ui;
 
 namespace HvBackup;
 
-public sealed class MainForm : Form
+public sealed partial class MainForm : Form
 {
     /// <summary>Колонка с кнопкой настройки правила ВМ.</summary>
     private const int ColGear = 1;
@@ -63,6 +63,7 @@ public sealed class MainForm : Form
     {
         _preview = preview;
         _settings = settings;
+        _history = preview ? new() : JobHistory.Load();
         _mcp = new McpHost(_settings);
         _scheduler = new BackupScheduler(_settings);
         _scheduler.Due += StartBackupFor;
@@ -71,7 +72,8 @@ public sealed class MainForm : Form
         BuildUi();
         if (_preview) return;
         AppLog.Logged += OnLog;
-        _scheduler.Start(() => _busy);
+        TrackSchedules();
+        _scheduler.Start();
         UpdateStatus();
         StartSettingsWatcher();
         ApplyMcpSettings();
@@ -112,6 +114,7 @@ public sealed class MainForm : Form
 
             _settingsWatcher = new FileSystemWatcher(dir, "settings.json")
             {
+                SynchronizingObject = this,
                 NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
                 EnableRaisingEvents = true
             };
@@ -131,15 +134,9 @@ public sealed class MainForm : Form
     /// <summary>Откладывает перечитывание настроек (файл мог быть перезаписан не полностью).</summary>
     private void QueueSettingsReload()
     {
-        try
-        {
-            if (_settingsReloadTimer == null || _settingsReloadTimer.Enabled) return;
-            _settingsReloadTimer.Start();
-        }
-        catch
-        {
-            // перечитывание настроек не должно ломать программу
-        }
+        if (Disposing || IsDisposed || _settingsReloadTimer == null) return;
+        _settingsReloadTimer.Stop();
+        _settingsReloadTimer.Start();
     }
 
     /// <summary>Перечитывает настройки с диска и применяет их по месту.</summary>
@@ -149,6 +146,8 @@ public sealed class MainForm : Form
         {
             var loaded = SettingsStore.Load();
             _settings.CopyFrom(loaded);
+            TrackSchedules();
+            _ = ReadStorageAsync();
             SyncVmSelection();
             _scheduler.Recalculate();
             ApplyMcpSettings();
@@ -834,13 +833,14 @@ public sealed class MainForm : Form
             if (!admin) SetStatus("Запустите программу от имени администратора — без прав Hyper-V недоступен.");
         }
         catch { }
+        _ = OpenWorkspaceAsync();
         BeginInvoke(new Action(AdjustVmColumns));
         ApplyAutoStart();
         CleanupLogs();
         await RefreshVmsAsync();
         if (IsDisposed) return;
         var startup = _settings.SelectedVms.Where(vm => _settings.PerVmSettings(vm)?.RunOnStart == true).ToList();
-        if (startup.Count > 0) StartBackupFor(startup);
+        if (startup.Count > 0 && _error.Length == 0) Enqueue(startup.Where(name => _machines.Any(m => m.Name.Equals(name, StringComparison.OrdinalIgnoreCase))), "startup");
     }
 
     /// <summary>Удаляет файлы журнала старше заданного срока хранения.</summary>
@@ -864,22 +864,8 @@ public sealed class MainForm : Form
         catch { }
     }
 
-    private async Task RefreshVmsAsync()
+    private void PopulateClassic(IReadOnlyList<VmInfo> vms)
     {
-        _btnRefresh.Enabled = false;
-        var (ok, vms, err) = await Task.Run(() => HyperV.ListVms());
-        if (!ok)
-        {
-            SetStatus("Нет доступа к Hyper-V: " + err);
-            AppLog.Warn("Нет доступа к списку виртуальных машин: " + err);
-            _btnRefresh.Enabled = true;
-            return;
-        }
-
-        var names = vms.Select(v => v.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (var stale in _settings.SelectedVms.Where(s => !names.Contains(s)).ToList())
-            _settings.SelectedVms.Remove(stale);
-
         // Выделение строк сохраняем: по нему выбирается машина для ручной копии.
         var selected = _lvVms.SelectedItems.Cast<ListViewItem>()
             .Select(i => i.Tag as string ?? "")
@@ -954,12 +940,11 @@ public sealed class MainForm : Form
 
     private void StartBackup()
     {
-        if (_busy)
+        if (_ready && _selected.Length > 0)
         {
-            SetStatus("Копирование уже выполняется.");
+            Enqueue([_selected], "manual");
             return;
         }
-
         var targets = SelectedVmNames(_lvVms.SelectedItems.Cast<ListViewItem>());
         if (targets.Count == 0)
         {
@@ -968,30 +953,25 @@ public sealed class MainForm : Form
                 "ГиперВ Резерв", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
-        _ = RunBackupAsync(targets);
+        Enqueue(targets, "manual");
     }
 
     /// <summary>Запуск копирования по расписанию: планировщик решил, что эти машины «должны» копироваться.</summary>
-    private void StartBackupFor(IReadOnlyList<string> vms)
-    {
-        if (_busy) return;
-        var targets = vms.Where(s => s.Length > 0).ToList();
-        if (targets.Count == 0) return;
-
-        AppLog.Info($"Запуск по расписанию: {string.Join(", ", targets)}.");
-        _ = RunBackupAsync(targets);
-    }
+    private void StartBackupFor(IReadOnlyList<string> vms) => Enqueue(vms, "schedule");
 
     /// <summary>Открывает диалог индивидуальных настроек виртуальной машины.</summary>
     private void OpenVmSettings(string vmName)
     {
         try
         {
-            using var form = new VmSettingsForm(_settings, vmName);
+            using var form = new VmSettingsForm(_settings, vmName) { EstimateMinutes = _history.Estimate };
+            form.RefreshForecast();
             if (form.ShowDialog(this) != DialogResult.OK) return;
 
             SettingsStore.Save(_settings);
             _scheduler.Recalculate();
+            TrackSchedules();
+            _ = ReadStorageAsync();
 
             SyncVmSelection();
             UpdateScheduleBadges();
@@ -1034,63 +1014,6 @@ public sealed class MainForm : Form
             .Where(s => s.Length > 0)
             .ToList();
 
-    private async Task RunBackupAsync(List<string> targets)
-    {
-        _busy = true;
-        _cts = new CancellationTokenSource();
-        _btnBackup.Enabled = false;
-        _btnRefresh.Enabled = false;
-        _btnRestore.Enabled = false;
-        _btnStop.Visible = true;
-
-        var okCount = 0;
-        var failed = 0;
-        try
-        {
-            foreach (var vmName in targets)
-            {
-                if (_cts.IsCancellationRequested) break;
-                SetStatus($"Копирование: {vmName}");
-                // Свой идентификатор на каждую машину: поздние фазы уборки предыдущей
-                // ВМ не должны перекрывать прогресс следующей.
-                var runId = _progressGate.Begin();
-                var engine = new BackupEngine(_settings, AppLog.Info, p => PostProgress(p, runId));
-                var res = await engine.RunAsync(vmName, _cts.Token);
-                if (res.Ok) okCount++;
-                else if (!res.Cancelled) failed++;
-            }
-        }
-        catch (Exception ex)
-        {
-            AppLog.Error("Непредвиденная ошибка: " + ex.Message);
-            failed++;
-        }
-        finally
-        {
-            _busy = false;
-            _cts?.Dispose();
-            _cts = null;
-            _btnBackup.Enabled = true;
-            _btnRefresh.Enabled = true;
-            _btnRestore.Enabled = true;
-            _btnStop.Visible = false;
-            _btnStop.Enabled = true;
-            _btnStop.Text = "Остановить";
-            // Сброс интерфейса выполняется до снятия активного запуска — всё, что уже
-            // поставлено в очередь (поздние фазы уборки), будет отброшено ниже.
-            _pb.Reset();
-            _lblPhase.Text = "Готов к работе";
-            _lblSpeed.Text = "—";
-            _lblEta.Text = "—";
-            _lblVolume.Text = "—";
-            _progressGate.End();
-            SetStatus(failed == 0
-                ? $"Готово. Успешно: {okCount}."
-                : $"Готово. Успешно: {okCount}, с ошибкой: {failed}.");
-            _ = RefreshVmsAsync();
-        }
-    }
-
     /// <summary>
     /// Обновление прогресса приходит из движка и может «опоздать»: фаза уборки
     /// (удаление точки, возврат типа точки) отправляется уже после того, как интерфейс
@@ -1106,6 +1029,13 @@ public sealed class MainForm : Form
             {
                 if (IsDisposed) return;
                 if (!_progressGate.IsCurrent(runId)) return;
+                _progress = new
+                {
+                    phase = p.Phase,
+                    percent = p.Indeterminate || p.Total <= 0 ? (int?)null : (int)Math.Clamp(p.Done * 100d / p.Total, 0, 100),
+                    speed = ProgressText.Speed(p), eta = ProgressText.Eta(p), volume = ProgressText.Volume(p)
+                };
+                _progressDirty = true;
                 _lblPhase.Text = p.Phase;
                 if (p.Indeterminate)
                 {
@@ -1129,13 +1059,16 @@ public sealed class MainForm : Form
     /// <summary>Подать обновление показателей в карточку (для демонстрации хода копирования).</summary>
     internal void UpdateProgress(BackupProgress p, int runId) => PostProgress(p, runId);
 
-    private void OnLog(AppLog.Entry entry)    {
+    private void OnLog(AppLog.Entry entry)
+    {
+        var job = _active;
         if (IsDisposed) return;
         try
         {
             BeginInvoke(new Action(() =>
             {
                 if (IsDisposed) return;
+                RememberLog(entry, job);
                 _txtLog.AppendText($"{entry.Time:dd.MM.yyyy HH:mm:ss} | {entry.Level} | {entry.Message}{Environment.NewLine}");
                 if (_txtLog.Lines.Length > 2000) _txtLog.Lines = _txtLog.Lines.Skip(1000).ToArray();
             }));
@@ -1143,7 +1076,11 @@ public sealed class MainForm : Form
         catch (InvalidOperationException) { }
     }
 
-    private void SetStatus(string text) => _lblStatus.Text = text;
+    private void SetStatus(string text)
+    {
+        _lblStatus.Text = text;
+        _dirty = true;
+    }
 
     private void UpdateStatus()
     {
@@ -1200,6 +1137,7 @@ public sealed class MainForm : Form
             SettingsStore.Save(_settings);
             _scheduler.Recalculate();
             ApplyAutoStart();
+            _ = ReadStorageAsync();
             ApplyMcpSettings();
             CleanupLogs();
             UpdateScheduleBadges();
@@ -1212,13 +1150,13 @@ public sealed class MainForm : Form
     /// Диалог восстановления виртуальной машины из найденной копии.
     /// <para><paramref name="vmNames"/> — машины, чьи копии показываем (пусто — все копии).</para>
     /// </summary>
-    private void ShowRestore(IReadOnlyList<string>? vmNames = null)
+    private void ShowRestore(IReadOnlyList<string>? vmNames = null, RecoveryMode mode = RecoveryMode.Restore)
     {
-        if (_busy)
+        if (_busy || _restoring || _probing.Count > 0)
         {
-            SetStatus("Копирование уже выполняется — восстановление отложено.");
+            SetStatus("Хранилище занято — восстановление отложено.");
             MessageBox.Show(this,
-                "Сейчас выполняется копирование. Восстановление доступно после его окончания.",
+                "Сейчас хранилище занято. Дождитесь завершения текущей операции.",
                 "ГиперВ Резерв", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
@@ -1227,8 +1165,9 @@ public sealed class MainForm : Form
         {
             // Кнопка в шапке — общий путь: восстановление из произвольной копии.
             // Кнопка у машины в списке — восстановление этой машины из её копий.
-            using var form = new RestoreForm(_settings, vmNames);
-            if (form.ShowDialog(this) != DialogResult.OK) return;
+            _restoring = true;
+            using var form = new RestoreForm(_settings, vmNames, mode);
+            if (form.ShowDialog(this) != DialogResult.OK || mode != RecoveryMode.Restore) return;
 
             SetStatus("Восстановление завершено.");
             AppLog.Info("Восстановление завершено — список машин обновлён.");
@@ -1239,6 +1178,12 @@ public sealed class MainForm : Form
             AppLog.Error("Ошибка восстановления: " + ex.Message);
             MessageBox.Show(this, "Не удалось выполнить восстановление: " + ex.Message,
                 "ГиперВ Резерв", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            _restoring = false;
+            _ = ReadStorageAsync();
+            StartQueue();
         }
     }
 
@@ -1268,11 +1213,12 @@ public sealed class MainForm : Form
         }
     }
 
-    private void OpenBackupFolder()
+    private void OpenBackupFolder(string? name = null)
     {
         try
         {
-            if (_lvVms.SelectedItems.Count != 1 || _lvVms.SelectedItems[0].Tag is not string name)
+            if (name == null && _lvVms.SelectedItems.Count == 1) name = _lvVms.SelectedItems[0].Tag as string;
+            if (string.IsNullOrWhiteSpace(name))
             {
                 MessageBox.Show(this, "Выберите одну виртуальную машину, чтобы открыть её папку копий.",
                     "Папка копий", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -1323,6 +1269,14 @@ public sealed class MainForm : Form
 
     private void OnFormClosing(object? sender, FormClosingEventArgs e)
     {
+        if (_busy && (_reallyExit || !_settings.MinimizeToTray))
+        {
+            e.Cancel = true;
+            _reallyExit = false;
+            MessageBox.Show(this, "Перед выходом дождитесь завершения задания или остановите его.", Text,
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
         if (_reallyExit) return;
         if (_settings.MinimizeToTray)
         {
@@ -1335,6 +1289,9 @@ public sealed class MainForm : Form
     {
         if (disposing)
         {
+            _clock.Dispose();
+            _lifetime.Cancel();
+            _cts?.Cancel();
             AppLog.Logged -= OnLog;
             _scheduler.Dispose();
             _mcp.Dispose();

@@ -38,6 +38,9 @@ public sealed class BackupCopyInfo
     public string CreatedText => Created == default ? "—" : Created.ToString("dd.MM.yyyy HH:mm");
 
     public string SizeText => ThrottledCopier.FormatBytes(SizeBytes);
+
+    internal (bool Active, string Text) Pin { get; set; } = (false, "Нет");
+    internal bool HasManifest { get; set; }
 }
 
 /// <summary>Параметры восстановления, заданные в диалоге.</summary>
@@ -91,23 +94,34 @@ public static class RestoreEngine
         AddRoot(settings.BackupRoot);
         foreach (var v in settings.PerVm.Values) AddRoot(v.BackupRoot);
 
-        var result = new List<BackupCopyInfo>();
+        return ScanFolders(roots);
+    }
 
-        foreach (var root in roots)
+    // Пользователь может указать корень хранилища, машину или саму версию.
+    internal static List<BackupCopyInfo> ScanFolders(IEnumerable<string> roots, Action<string>? warn = null,
+        CancellationToken ct = default)
+    {
+        var result = new Dictionary<string, BackupCopyInfo>(StringComparer.OrdinalIgnoreCase);
+        void Visit(string path, int depth)
         {
-            if (!Directory.Exists(root)) continue;
-
-            foreach (var vmDir in SafeGetDirectories(root))
+            ct.ThrowIfCancellationRequested();
+            try
             {
-                foreach (var copyDir in SafeGetDirectories(vmDir))
-                {
-                    var info = Describe(copyDir);
-                    if (info != null) result.Add(info);
-                }
+                var dir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+                if (File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint)) return;
+                var copy = Describe(dir);
+                if (copy != null) result[dir] = copy;
+                else if (depth < 2)
+                    foreach (var sub in Directory.EnumerateDirectories(dir)) Visit(sub, depth + 1);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException)
+            {
+                warn?.Invoke(path + " — " + ex.Message);
             }
         }
-
-        return result
+        foreach (var root in roots.Where(r => !string.IsNullOrWhiteSpace(r)).Distinct(StringComparer.OrdinalIgnoreCase))
+            Visit(root, 0);
+        return result.Values
             .OrderByDescending(x => x.Created)
             .ThenBy(x => x.VmName, StringComparer.CurrentCultureIgnoreCase)
             .ToList();
@@ -122,7 +136,7 @@ public static class RestoreEngine
     /// <summary>
     /// Разносит одну целевую папку по назначению: для экспорта Hyper-V — диски
     /// и конфигурация в своих подпапках, для копии-контрольной точки — сама папка
-    /// (готовый скрипт сам создаёт внутри подпапку Disks).
+    /// (программа создаёт внутри подпапку Disks).
     /// </summary>
     public static (string VhdPath, string VmPath) SplitDestination(string dest, bool isExport)
     {
@@ -137,20 +151,47 @@ public static class RestoreEngine
     /// Удаляет папку копии. Сначала переименовывает её — чтобы папка перестала считаться
     /// копией и её нельзя было случайно выбрать, — затем удаляет содержимое.
     /// </summary>
-    public static bool DeleteCopy(string folder, Action<string>? log = null)
+    public static bool DeleteCopy(string folder, Action<string>? log = null, BackupCopyInfo? preview = null)
     {
         try
         {
-            if (!Directory.Exists(folder)) return true;
+            try { _ = File.GetAttributes(folder); }
+            catch (DirectoryNotFoundException) { return true; }
+            catch (FileNotFoundException) { return true; }
+            var before = preview ?? Describe(folder);
+            if (before == null) return false;
+            using var lease = DestinationStore.Acquire(before.VmName);
+            var current = Describe(folder);
+            if (current == null || current.Pin.Active)
+            {
+                log?.Invoke("Копия защищена или не распознана: " + folder);
+                return false;
+            }
+            if (DestinationStore.IsPending(current.VmName, current.Folder))
+            {
+                log?.Invoke("Копия ожидает отправки: " + folder);
+                return false;
+            }
+            if (!string.Equals(current.Folder, before.Folder, StringComparison.OrdinalIgnoreCase)
+                || current.SizeBytes != before.SizeBytes || current.VmName != before.VmName || current.Kind != before.Kind)
+            {
+                log?.Invoke("Состав копии изменился. Обновите список: " + folder);
+                return false;
+            }
 
             var trimmed = folder.TrimEnd(Path.DirectorySeparatorChar);
             var parent = Path.GetDirectoryName(trimmed) ?? "";
-            var name = Path.GetFileName(trimmed);
             // Имя не должно начинаться с даты — иначе папка продолжит считаться копией.
-            var trash = Path.Combine(parent,
-                "удаляется-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + name.Substring(0, Math.Min(8, name.Length)));
+            var trash = Path.Combine(parent, "удаляется-" + Guid.NewGuid().ToString("N"));
 
+            if (CopySafety.IsPinned(trimmed)) return false;
             Directory.Move(trimmed, trash);
+            if (CopySafety.IsPinned(trash))
+            {
+                Directory.Move(trash, trimmed);
+                log?.Invoke("Удаление остановлено. Копия защищена: " + trimmed);
+                return false;
+            }
             try
             {
                 Directory.Delete(trash, true);
@@ -210,7 +251,12 @@ public static class RestoreEngine
     internal static BackupCopyInfo? Describe(string folder)
     {
         var name = Path.GetFileName(folder.TrimEnd(Path.DirectorySeparatorChar));
-        if (!BackupEngine.IsCopyFolderName(name)) return null;
+        if (!BackupEngine.IsCopyFolderName(name) || name.Contains(".partial-", StringComparison.OrdinalIgnoreCase)
+            || !Directory.Exists(folder)) return null;
+
+        if (Directory.EnumerateDirectories(folder).Any(d => BackupEngine.IsCopyFolderName(Path.GetFileName(d))))
+            return null;
+        var files = CopySafety.Inventory(folder);
 
         var created = DateTime.TryParseExact(name[..19], "yyyy-MM-dd_HH-mm-ss",
             CultureInfo.InvariantCulture, DateTimeStyles.None, out var d) ? d : DateTime.MinValue;
@@ -228,7 +274,7 @@ public static class RestoreEngine
         try
         {
             var infoPath = Path.Combine(folder, "vm-info.json");
-            if (File.Exists(infoPath))
+            if (files.TryGetValue("vm-info.json", out var metadata) && metadata.Length <= 1024 * 1024)
             {
                 using var doc = JsonDocument.Parse(File.ReadAllText(infoPath));
                 var root = doc.RootElement;
@@ -248,7 +294,9 @@ public static class RestoreEngine
             VmName = vmName,
             Folder = folder,
             Created = created,
-            SizeBytes = BackupEngine.DirectorySize(folder),
+            SizeBytes = files.Values.Sum(f => f.Length),
+            Pin = CopySafety.PinStatus(folder),
+            HasManifest = files.ContainsKey(CopySafety.ManifestFile),
             Kind = exportRoot != null ? "export" : "checkpoint",
             Consistency = consistency,
             ExportRoot = exportRoot ?? ""
@@ -303,6 +351,29 @@ public static class RestoreEngine
                 return result;
             }
 
+            using var lease = DestinationStore.Acquire(copy.VmName);
+            var current = Describe(copy.Folder);
+            if (current == null || current.VmName != copy.VmName || current.Kind != copy.Kind ||
+                current.HasManifest != copy.HasManifest || current.ExportRoot != copy.ExportRoot)
+                throw new InvalidDataException("Копия изменилась. Обновите список перед восстановлением.");
+            if (copy.HasManifest)
+            {
+                try
+                {
+                    await CopySafety.VerifyManifestAsync(copy.Folder, ct, (done, total) =>
+                        progress?.Invoke(new BackupProgress { Phase = "Сверка SHA-256", Done = done, Total = total }))
+                        .ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    new RecoveryCheckResult(DateTimeOffset.Now, false, ex.Message).Save(copy.Folder, RecoveryCheck.Hash);
+                    throw;
+                }
+                new RecoveryCheckResult(DateTimeOffset.Now, true, "Суммы совпадают перед восстановлением.")
+                    .Save(copy.Folder, RecoveryCheck.Hash);
+            }
+            ct.ThrowIfCancellationRequested();
+
             if (copy.IsExport)
             {
                 progress?.Invoke(new BackupProgress
@@ -356,11 +427,10 @@ public static class RestoreEngine
             {
                 progress?.Invoke(new BackupProgress
                 {
-                    Phase = "Восстановление: запуск скрипта из копии",
+                    Phase = "Восстановление дисков и создание ВМ",
                     Indeterminate = true
                 });
 
-                var script = Path.Combine(copy.Folder, "restore.ps1");
                 var dest = options.VmPath.Trim();
                 if (string.IsNullOrWhiteSpace(dest))
                 {
@@ -368,15 +438,9 @@ public static class RestoreEngine
                     return result;
                 }
 
-                if (!File.Exists(script))
-                {
-                    result.Error = "В папке копии нет скрипта restore.ps1 — восстановить её автоматически нельзя.";
-                    return result;
-                }
-
-                log?.Invoke($"Восстановление копии «{copy.VmName}» скриптом restore.ps1 в {dest}.");
-                var (ok, name, id, err) = await Task.Run(() => HyperV.RunRestoreScript(
-                    script, dest, options.VmName, options.StartAfter)).ConfigureAwait(false);
+                log?.Invoke($"Восстановление копии «{copy.VmName}» по описанию дисков в {dest}.");
+                var (ok, name, id, err) = await Task.Run(() => HyperV.RestoreCheckpoint(
+                    copy.Folder, dest, options.VmName, options.StartAfter)).ConfigureAwait(false);
                 if (!ok)
                 {
                     result.Error = FriendlyError(err);

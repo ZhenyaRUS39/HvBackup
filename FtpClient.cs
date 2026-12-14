@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
@@ -39,6 +40,24 @@ public sealed class FtpClient : IDisposable
     public bool Passive { get; set; } = true;
 
     public int TimeoutMs { get; set; } = 60000;
+    private TimeSpan Timeout => TimeSpan.FromMilliseconds(TimeoutMs);
+
+    private async Task<TcpClient> OpenSocketAsync(string host, int port)
+    {
+        var socket = new TcpClient();
+        try
+        {
+            using var limit = new CancellationTokenSource(TimeoutMs);
+            await socket.ConnectAsync(host, port, limit.Token);
+            return socket;
+        }
+        catch (Exception e)
+        {
+            socket.Dispose();
+            if (e is OperationCanceledException) throw new TimeoutException("Сервер FTP не ответил вовремя.");
+            throw;
+        }
+    }
 
     /// <summary>Не проверять сертификат сервера (для FTPS с самоподписанным сертификатом).</summary>
     public bool SkipCertificateValidation { get; set; }
@@ -53,12 +72,18 @@ public sealed class FtpClient : IDisposable
         _implicitTls = implicitTls;
     }
 
+    internal static FtpClient FromSettings(AppSettings eff) =>
+        new(eff.FtpHost, eff.FtpPort, eff.FtpUser, eff.FtpPassword, eff.FtpTlsMode == 1, eff.FtpTlsMode == 2)
+        {
+            Passive = eff.FtpPassive,
+            SkipCertificateValidation = eff.FtpSkipCertificateValidation
+        };
+
     // ─────────────────────────────── Подключение ───────────────────────────────
 
     public async Task ConnectAsync()
     {
-        _tcp = new TcpClient();
-        await _tcp.ConnectAsync(_host, _port);
+        _tcp = await OpenSocketAsync(_host, _port);
         _control = _tcp.GetStream();
 
         if (_implicitTls)
@@ -113,7 +138,7 @@ public sealed class FtpClient : IDisposable
             TargetHost = _host,
             EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
             CertificateRevocationCheckMode = X509RevocationMode.NoCheck
-        });
+        }).WaitAsync(Timeout);
         return ssl;
     }
 
@@ -127,8 +152,10 @@ public sealed class FtpClient : IDisposable
 
     private async Task<Reply> SendCommandAsync(string command, int[]? expected)
     {
+        if (command.IndexOfAny(['\r', '\n', '\0']) >= 0)
+            throw new InvalidDataException("Недопустимый символ в параметрах FTP.");
         var bytes = Encoding.UTF8.GetBytes(command + "\r\n");
-        await _control!.WriteAsync(bytes, 0, bytes.Length);
+        await _control!.WriteAsync(bytes, 0, bytes.Length).WaitAsync(Timeout);
         await _control.FlushAsync();
         var reply = await ReadReplyAsync();
         if (expected != null && !expected.Contains(reply.Code))
@@ -200,18 +227,14 @@ public sealed class FtpClient : IDisposable
             if (epsv.Code == 229)
             {
                 var port = ParseExtendedPassive(epsv.Text);
-                var c = new TcpClient();
-                await c.ConnectAsync(_host, port);
-                return c;
+                return await OpenSocketAsync(_host, port);
             }
 
             var pasv = await SendCommandAsync("PASV", null);
             if (pasv.Code != 227)
                 throw new FtpException(pasv.Code, "Сервер не дал пассивный канал: " + pasv.Text);
             var (ip, p) = ParsePassive(pasv.Text);
-            var client = new TcpClient();
-            await client.ConnectAsync(ip, p);
-            return client;
+            return await OpenSocketAsync(ip.ToString(), p);
         }
 
         // Активный режим: мы слушаем, сервер подключается к нам.
@@ -288,7 +311,7 @@ public sealed class FtpClient : IDisposable
                     TargetHost = _host,
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                     CertificateRevocationCheckMode = X509RevocationMode.NoCheck
-                });
+                }).WaitAsync(Timeout);
                 stream = ssl;
             }
 
@@ -301,7 +324,7 @@ public sealed class FtpClient : IDisposable
                 int read;
                 while ((read = await fs.ReadAsync(buffer.AsMemory(0, buffer.Length), ct)) > 0)
                 {
-                    await stream.WriteAsync(buffer.AsMemory(0, read), ct);
+                    await stream.WriteAsync(buffer.AsMemory(0, read), ct).AsTask().WaitAsync(Timeout, ct);
                     sent += read;
                     if (limitBytesPerSec > 0)
                     {
@@ -312,7 +335,7 @@ public sealed class FtpClient : IDisposable
                     progress?.Report(sent);
                 }
             }
-            await stream.FlushAsync(ct);
+            await stream.FlushAsync(ct).WaitAsync(Timeout, ct);
             data.Close();
 
             var done = await ReadReplyAsync();
@@ -328,9 +351,10 @@ public sealed class FtpClient : IDisposable
     public async Task<long> GetSizeAsync(string remotePath)
     {
         var reply = await SendCommandAsync("SIZE " + remotePath, null);
-        if (reply.Code != 213) return -1;
+        if (reply.Code == 550) return -1;
         var parts = reply.Text.Trim().Split(' ');
-        return parts.Length > 0 && long.TryParse(parts[^1], out var size) ? size : -1;
+        if (reply.Code == 213 && long.TryParse(parts[^1], out var size) && size >= 0) return size;
+        throw new FtpException(reply.Code, "Не удалось определить размер файла " + remotePath);
     }
 
     /// <summary>Создаёт каталог (и все родительские).</summary>
@@ -351,54 +375,151 @@ public sealed class FtpClient : IDisposable
     public async Task<List<FtpEntry>> ListAsync(string remotePath) =>
         ParseListing(await ReadTextAsync(remotePath, directory: true));
 
-    internal Task<string> ReadMetadataAsync(string remotePath) => ReadTextAsync(remotePath, directory: false);
-
-    private async Task<string> ReadTextAsync(string remotePath, bool directory)
+    // Некоторые FTP-серверы скрывают точечные файлы даже в MLSD. При ротации
+    // и скачивании такой ответ нельзя считать доказательством отсутствия защиты.
+    internal async Task<List<FtpEntry>> BackupEntriesAsync(string remotePath, bool strict = false)
     {
-        var data = await OpenDataConnectionAsync();
+        var entries = ParseListing(await ReadTextAsync(remotePath, directory: true), strict);
+        foreach (var marker in new[] { CopySafety.ManifestFile, CopySafety.PinFile })
+        {
+            if (entries.Any(e => e.Name == marker)) continue;
+            var size = await GetSizeAsync(remotePath.TrimEnd('/') + "/" + marker);
+            if (size >= 0) entries.Add(new FtpEntry { Name = marker, Size = size });
+        }
+        return entries;
+    }
+
+    internal Task<string> ReadMetadataAsync(string remotePath, int maxBytes = 1024 * 1024) =>
+        ReadTextAsync(remotePath, directory: false, maxBytes);
+
+    private async Task<string> ReadTextAsync(string remotePath, bool directory, int maxBytes = 16 * 1024 * 1024)
+    {
+        using var ms = new MemoryStream();
+        await ReceiveAsync(remotePath, directory, ms, maxBytes, CancellationToken.None);
+        return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+    }
+
+    private async Task ReceiveAsync(string remotePath, bool directory, Stream target, long maxBytes, CancellationToken ct)
+    {
+        using var data = await OpenDataConnectionAsync();
+        var reply = await SendCommandAsync((directory ? "MLSD " : "RETR ") + remotePath, null);
+        if (directory && reply.Code >= 400)
+            reply = await SendCommandAsync("LIST " + remotePath, null);
+        if (reply.Code is not (125 or 150))
+            throw new FtpException(reply.Code, "Не удалось прочитать " + remotePath + ": " + reply.Text);
+
+        Stream stream = data.GetStream();
+        if (_protPrivate)
+        {
+            var ssl = new SslStream(stream, false,
+                (s, c, ch, e) => SkipCertificateValidation || e == SslPolicyErrors.None);
+            await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = _host,
+                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                CertificateRevocationCheckMode = X509RevocationMode.NoCheck
+            }, ct).WaitAsync(Timeout);
+            stream = ssl;
+        }
+
+        var buffer = new byte[128 * 1024];
+        int read;
+        long length = 0;
+        while ((read = await stream.ReadAsync(buffer, ct).AsTask().WaitAsync(Timeout, ct)) > 0)
+        {
+            length += read;
+            if (length > maxBytes) throw new InvalidDataException("Файл FTP слишком велик: " + remotePath);
+            await target.WriteAsync(buffer.AsMemory(0, read), ct);
+        }
+        data.Close();
+        var done = await ReadReplyAsync();
+        if (done.Code is not (226 or 250)) throw new FtpException(done.Code, "Ошибка чтения: " + done.Text);
+    }
+
+    internal async Task<string> ChecksumAsync(string remotePath, long length, CancellationToken ct)
+    {
+        using var hash = SHA256.Create();
+        using var sink = new CryptoStream(Stream.Null, hash, CryptoStreamMode.Write);
+        await ReceiveAsync(remotePath, false, sink, length, ct);
+        await sink.FlushFinalBlockAsync(ct);
+        return Convert.ToHexString(hash.Hash!);
+    }
+
+    internal async Task DownloadFileAsync(string remotePath, string localPath, CancellationToken ct)
+    {
+        await using var output = new FileStream(localPath, FileMode.CreateNew, FileAccess.Write,
+            FileShare.None, 128 * 1024, useAsync: true);
+        await ReceiveAsync(remotePath, false, output, long.MaxValue, ct);
+    }
+
+    /// <summary>Сначала скачивает в соседний каталог. Битая или отменённая копия не попадёт в список.</summary>
+    internal async Task DownloadCopyAsync(string remoteFolder, string emptyLocalFolder, CancellationToken ct)
+    {
+        var target = Path.TrimEndingDirectorySeparator(Path.GetFullPath(emptyLocalFolder));
+        CopySafety.RequireRegularFolder(Path.GetDirectoryName(target)!);
+        if (Directory.Exists(target) || File.Exists(target)) throw new IOException("Папка назначения уже существует.");
+        var partial = target + ".partial-" + Guid.NewGuid().ToString("N");
+        Directory.CreateDirectory(partial);
         try
         {
-            var reply = await SendCommandAsync((directory ? "MLSD " : "RETR ") + remotePath, null);
-            if (directory && reply.Code >= 400)
-                reply = await SendCommandAsync("LIST " + remotePath, null);
-            if (reply.Code >= 400) throw new FtpException(reply.Code, "Не удалось прочитать " + remotePath + ": " + reply.Text);
-
-            Stream stream = data.GetStream();
-            if (_protPrivate)
-            {
-                var ssl = new SslStream(stream, false,
-                    (s, c, ch, e) => SkipCertificateValidation || e == SslPolicyErrors.None);
-                await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
-                {
-                    TargetHost = _host,
-                    EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-                    CertificateRevocationCheckMode = X509RevocationMode.NoCheck
-                });
-                stream = ssl;
-            }
-
-            using var ms = new MemoryStream();
-            var buffer = new byte[16384];
-            int read;
-            while ((read = await stream.ReadAsync(buffer)) > 0)
-            {
-                if (!directory && ms.Length + read > 1024 * 1024)
-                    throw new InvalidDataException("Слишком большой vm-info.json.");
-                ms.Write(buffer, 0, read);
-            }
-            data.Close();
-            var done = await ReadReplyAsync();
-            if (done.Code >= 400) throw new FtpException(done.Code, "Ошибка чтения: " + done.Text);
-            return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+            await FetchFolderAsync(remoteFolder, partial, 0, ct);
+            if (!File.Exists(Path.Combine(partial, "vm-info.json")))
+                throw new InvalidDataException("Нет описания копии vm-info.json.");
+            if (File.Exists(Path.Combine(partial, CopySafety.ManifestFile)))
+                await CopySafety.VerifyManifestAsync(partial, ct);
+            ct.ThrowIfCancellationRequested();
+            Directory.Move(partial, target);
         }
-        finally
+        catch
         {
-            data.Dispose();
+            BackupEngine.TryDeleteFolder(partial);
+            throw;
         }
     }
 
+    private async Task FetchFolderAsync(string remote, string local, int depth, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (depth > 64) throw new InvalidDataException("Слишком много вложенных каталогов FTP.");
+        CopySafety.RequireRegularFolder(local);
+        var entries = depth == 0 ? await BackupEntriesAsync(remote, strict: true)
+            : ParseListing(await ReadTextAsync(remote, directory: true), strict: true);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in entries)
+        {
+            ct.ThrowIfCancellationRequested();
+            var name = entry.Name;
+            if (name is "" or "." or ".." || name.EndsWith(' ') || name.EndsWith('.') ||
+                IsDeviceName(name) ||
+                name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || !seen.Add(name))
+                throw new InvalidDataException("Недопустимое имя в каталоге FTP: " + name);
+            var path = Path.Combine(local, name);
+            var child = remote.TrimEnd('/') + "/" + name;
+            if (entry.IsDirectory)
+            {
+                Directory.CreateDirectory(path);
+                await FetchFolderAsync(child, path, depth + 1, ct);
+            }
+            else
+            {
+                await DownloadFileAsync(child, path, ct);
+                if (entry.Size > 0 && new FileInfo(path).Length != entry.Size)
+                    throw new IOException("Не совпадает размер загруженного файла: " + name);
+            }
+        }
+    }
+
+    private static bool IsDeviceName(string name)
+    {
+        var stem = name.Split('.', 2)[0].TrimEnd().ToUpperInvariant();
+        return stem is "CON" or "NUL" or "AUX" or "PRN" or "CONIN$" or "CONOUT$" ||
+            (stem.Length == 4 && stem[..3] is "COM" or "LPT" && "0123456789¹²³".Contains(stem[3]));
+    }
+
     /// <summary>Разбор листинга: поддерживаются форматы MLSD (type=...;size=...) и LIST (unix).</summary>
-    public static List<FtpEntry> ParseListing(string text)
+    public static List<FtpEntry> ParseListing(string text) => ParseListing(text, strict: false);
+
+    private static List<FtpEntry> ParseListing(string text, bool strict)
     {
         var entries = new List<FtpEntry>();
         foreach (var raw in text.Split('\n'))
@@ -424,12 +545,17 @@ public sealed class FtpClient : IDisposable
                         entry.Size = size;
                 }
                 entry.IsDirectory = type.Equals("dir", StringComparison.OrdinalIgnoreCase);
+                if (strict && type.ToLowerInvariant() is not ("dir" or "file" or "cdir" or "pdir"))
+                    throw new InvalidDataException("Ссылки и специальные файлы FTP не поддерживаются.");
                 if (!entry.IsDirectory && !type.Equals("file", StringComparison.OrdinalIgnoreCase)) continue;
                 if (!string.IsNullOrEmpty(entry.Name)) entries.Add(entry);
             }
             else
             {
                 var parts = line.Split(' ', 9, StringSplitOptions.RemoveEmptyEntries);
+                if (strict && (parts.Length != 9 || parts[0][0] is not ('d' or '-')) &&
+                    !line.StartsWith("total ", StringComparison.Ordinal))
+                    throw new InvalidDataException("Неподдерживаемый формат каталога FTP.");
                 if (parts.Length != 9 || parts[0][0] is not ('d' or '-')) continue;
                 var entry = new FtpEntry
                 {
@@ -457,9 +583,13 @@ public sealed class FtpClient : IDisposable
     }
 
     /// <summary>Удаляет каталог вместе со всем содержимым.</summary>
-    public async Task DeleteDirectoryAsync(string remotePath)
+    public async Task DeleteDirectoryAsync(string remotePath, bool backupRoot = false)
     {
-        var entries = await ListAsync(remotePath);
+        var entries = backupRoot ? await BackupEntriesAsync(remotePath, strict: true) : await ListAsync(remotePath);
+        if (backupRoot && entries.FirstOrDefault(e => e.Name == CopySafety.PinFile) is { } pin &&
+            (pin.IsDirectory || pin.Size > 4096 || CopySafety.PinIsActive(
+                await ReadMetadataAsync(remotePath.TrimEnd('/') + "/" + CopySafety.PinFile, 4096))))
+            throw new InvalidDataException("Копия на FTP защищена от удаления.");
         foreach (var e in entries)
         {
             if (e.Name == "." || e.Name == "..") continue;
@@ -513,13 +643,15 @@ public sealed class FtpClient : IDisposable
 
         public override bool CanRead => true;
         public override bool CanSeek => false;
-        public override bool CanWrite => false;
+        public override bool CanWrite => _inner.CanWrite;
         public override long Length => throw new NotSupportedException();
         public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-        public override void Flush() { }
+        public override void Flush() => _inner.Flush();
         public override long Seek(long o, SeekOrigin s) => throw new NotSupportedException();
         public override void SetLength(long v) => throw new NotSupportedException();
-        public override void Write(byte[] b, int o, int c) => throw new NotSupportedException();
+        public override void Write(byte[] b, int o, int c) => _inner.Write(b, o, c);
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default) =>
+            _inner.WriteAsync(buffer, ct);
 
         public override int Read(byte[] buffer, int offset, int count)
         {
