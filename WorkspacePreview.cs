@@ -64,10 +64,23 @@ public sealed partial class MainForm
                     const string smoke = """
                         (() => {
                           const click = (a,v) => document.querySelector('[data-a="'+a+'"][data-value="'+v+'"]').click();
+                          const navigation = () => {
+                            const header = document.querySelector('header.nav');
+                            const tabs = [...document.querySelectorAll('header.nav [data-a="view"]')];
+                            if (!header || tabs.length !== 3) return null;
+                            const bounds = header.getBoundingClientRect();
+                            const buttons = tabs.map(button => button.getBoundingClientRect());
+                            if (bounds.top !== 0 || buttons.some((r,i) => r.top !== buttons[0].top ||
+                                r.width === 0 || (i > 0 && r.left < buttons[i - 1].right))) return null;
+                            return JSON.stringify(buttons.map(r => [r.left,r.top,r.width,r.height]));
+                          };
                           click('select','FILES-01');
+                          const initial = navigation();
+                          if (!initial) return false;
                           for (const v of [1,2,0]) {
                             click('view',v);
-                            if (!document.querySelector('[data-a="view"][data-value="'+v+'"][aria-pressed="true"]') ||
+                            if (navigation() !== initial ||
+                                !document.querySelector('[data-a="view"][data-value="'+v+'"][aria-pressed="true"]') ||
                                 !document.querySelector('[data-a="select"][data-value="FILES-01"][aria-pressed="true"]')) return false;
                           }
                           click('select','SQL-01');
@@ -75,7 +88,7 @@ public sealed partial class MainForm
                         })()
                         """;
                     var ok = await form._web.CoreWebView2.ExecuteScriptAsync(smoke);
-                    if (ok != "true") throw new InvalidOperationException("Выбор ВМ потерян при переключении вида.");
+                    if (ok != "true") throw new InvalidOperationException("При переключении сместились вкладки или изменился выбор ВМ.");
                     await Task.Delay(350);
                 }
                 await using var file = File.Create(path);
