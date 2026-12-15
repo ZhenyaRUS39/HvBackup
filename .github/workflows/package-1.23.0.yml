@@ -1,0 +1,84 @@
+name: Release HvBackup v1.23.0
+on:
+  push:
+    branches: [codex/package-v1.23.0]
+    paths: [.github/workflows/package-1.23.0.yml]
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: hvbackup-release-v1.23.0
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.repository == 'ZhenyaRUS39/HvBackup'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_REPO: ZhenyaRUS39/HvBackup
+      TARGET_SHA: b9ae69983c5483dd7d8852c7feb60a1ec113653a
+    steps:
+      - name: Проверить исходники и скачать проверенную сборку Windows x64
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for commit in "$TARGET_SHA" 8974efa959067cf92642c14639e1c063f6601b77; do
+            tree=$(gh api "repos/$GH_REPO/git/commits/$commit" --jq .tree.sha)
+            [[ "$tree" == '079db70106c7e8809589d3b8e6f5c0292adf284b' ]]
+          done
+          [[ "$(gh api "repos/$GH_REPO/actions/runs/49476399805" --jq .conclusion)" == success ]]
+          [[ "$(gh api "repos/$GH_REPO/actions/runs/49476399805" --jq .head_sha)" == "$TARGET_SHA" ]]
+          gh api "repos/$GH_REPO/actions/artifacts/16849442361/zip" > build.zip
+          echo 'cf6da88766d82166897b0663ba2e1d64c98802f6983cf0b87cbe0a2a743bfd53  build.zip' | sha256sum --check --strict
+      - name: Проверить EXE и HTML и подготовить файлы релиза
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from hashlib import sha256
+          from pathlib import Path
+          from zipfile import ZipFile
+          with ZipFile('build.zip') as archive:
+              exe = archive.read('HvBackup.exe')
+              demo = archive.read('HvBackup.html').replace(b'\r\n', b'\n')
+          if exe[:2] != b'MZ' or len(exe) < 1000000 or '1.23.0'.encode('utf-16le') not in exe:
+              raise ValueError('Incorrect Windows binary or version')
+          if sha256(demo).hexdigest() != '46f215cd9400738b0d26c8e0d9180b758ab93446753997aec1e40730112b6469':
+              raise ValueError('HTML does not match the reviewed version')
+          Path('HvBackup-1.23.0.exe').write_bytes(exe)
+          Path('HvBackup-1.23.0.html').write_bytes(demo)
+          PY
+          sha256sum HvBackup-1.23.0.exe HvBackup-1.23.0.html
+      - name: Опубликовать стабильный релиз и проверить тег
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          **[Скачать HvBackup-1.23.0.exe для Windows x64](https://github.com/ZhenyaRUS39/HvBackup/releases/download/v1.23.0/HvBackup-1.23.0.exe)** · [Скачать HTML-демо](https://github.com/ZhenyaRUS39/HvBackup/releases/download/v1.23.0/HvBackup-1.23.0.html)
+
+          ### Настройка бэкапа
+
+          Выберите ВМ в «Диспетчере» и нажмите **«Настроить бэкап»**. Откроется правило этой машины. В верхнем списке окна можно выбрать другую ВМ. Убраны дублирующие панели классического интерфейса, которые мешали выбору машины.
+
+          ### Удаление одной версии
+
+          Нажмите **красную корзину справа в строке копии** и подтвердите удаление. Корзина доступна в окнах восстановления, проверки и управления. Удаляется только выбранная папка на диске или NAS. Защищённые и ожидающие отправки копии сохраняются.
+
+          ### Как освободить место до записи
+
+          В правиле нужной ВМ под полем «Хранить копий» включите **«Удалять старые копии до записи новой при достижении лимита»** и сохраните настройки. При лимите 3 сначала удалится самая старая из трёх версий, затем начнётся запись новой. Правило действует отдельно для диска, NAS и FTP/FTPS.
+
+          **По умолчанию настройка выключена.** Если включить её, при сбое удалённая копия не вернётся. При лимите 1 можно остаться без копий. Для временного экспорта с ограничением скорости всё ещё нужно дополнительное место.
+
+          [Все 438 автоматических проверок прошли успешно](https://github.com/ZhenyaRUS39/HvBackup/actions/runs/49476399805). Для проверок использованы временные файлы и локальный FTP. Экспорт реальных ВМ, внешний NAS и FTPS не проверялись.
+
+          ### Перед запуском
+
+          Нужны Windows x64 с Hyper-V, права администратора и .NET 8 Desktop Runtime. Для трёх представлений нужен Microsoft Edge WebView2 Runtime. Если он недоступен, откроется классическое окно. HTML-демо работает в браузере с вымышленными данными.
+          NOTES
+          existing=$(gh api "repos/$GH_REPO/git/matching-refs/tags/v1.23.0" --jq '.[] | select(.ref == "refs/tags/v1.23.0") | .object.sha')
+          [[ -z "$existing" ]]
+          gh release create v1.23.0 HvBackup-1.23.0.exe HvBackup-1.23.0.html --repo "$GH_REPO" --target "$TARGET_SHA" --title "ГиперВ Резерв 1.23.0" --notes-file "$RUNNER_TEMP/notes.md" --latest
+          [[ "$(gh api "repos/$GH_REPO/commits/v1.23.0" --jq .sha)" == "$TARGET_SHA" ]]
+          gh release view v1.23.0 --repo "$GH_REPO" --json url,tagName,isDraft,isPrerelease,assets --jq '{url,tagName,isDraft,isPrerelease,assets:[.assets[] | {name,size,digest}]}'
