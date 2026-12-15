@@ -113,6 +113,7 @@ public sealed partial class MainForm
         var web = _web;
         _web = null;
         web?.Dispose();
+        _classic.Visible = true;
         AppLog.Warn("Классическое окно. Не удалось открыть WebView2: " + reason);
         if (_preview) { _error = reason; return; }
         if (_machines.Count > 0) PopulateClassic(_machines);
@@ -133,6 +134,7 @@ public sealed partial class MainForm
             switch (action)
             {
                 case "ready":
+                    _classic.Visible = false;
                     _ready = true;
                     SendState();
                     break;
@@ -326,8 +328,11 @@ public sealed partial class MainForm
                 try
                 {
                     var storage = DestinationStore.Snapshot(settings, vm.Name);
-                    var space = WorkspacePlan.Space(settings.ForVm(vm.Name), vm.Bytes);
-                    result[vm.Name] = new(storage, space.Low, space.Text);
+                    var rule = settings.ForVm(vm.Name);
+                    var space = WorkspacePlan.Space(rule, vm.Bytes);
+                    var note = rule.DeleteBeforeBackup && space.Low
+                        ? " Оценка до удаления старых копий по лимиту." : "";
+                    result[vm.Name] = new(storage, space.Low, space.Text + note);
                 }
                 catch (Exception ex) { AppLog.Warn($"Не удалось прочитать состояние «{vm.Name}»: {ex.Message}"); }
             }

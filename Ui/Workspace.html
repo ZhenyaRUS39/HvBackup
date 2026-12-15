@@ -639,7 +639,7 @@ const stat=(v,small=false)=>`<span class="st ${status(v)}" title="${esc(v.error|
 const detailLink=v=>`<button class="link" title="Сведения о ВМ · ${esc(v.name)}" ${attr('details',v.name)}><b class="cut">${esc(v.name)}</b>${svg('ChevronRight',17)}</button>`;
 const copyBtn=v=>btn('Создать копию','CopyPlus','backup',v.name,'primary');
 const retryBtn=(v,d)=>btn('Повторить отправку','RefreshCw','retry',v.name,'',d.kind);
-const ruleBtn=v=>btn('Настроить','SlidersHorizontal','rule',v.name);
+const ruleBtn=v=>btn('Настроить бэкап','SlidersHorizontal','rule',v.name);
 const restoreBtn=v=>btn('Восстановить','History','restore',v?.name);
 const verifyBtn=v=>btn('Проверить копию','ShieldCheck','verify',v.name);
 const catchBtn=v=>btn('Запустить сейчас','Play','catchup',v.name);
@@ -732,7 +732,11 @@ function dispatcher(){
   const ftp=state.vms.some(x=>stores(x)[2].label==='FTPS')&&!state.vms.some(x=>stores(x)[2].label==='FTP'&&stores(x)[2].enabled)?'FTPS':'FTP';
   const capacity=v?.capacity?`<div class="cap row">${mark('HardDrive')}<div><b>Место на диске</b>${cut(v.capacity,'muted')}</div></div>`:'';
   let actions='';
-  if(multi.size>1)actions=`<div class="summary"><b>Выбрано машин · ${multi.size}</b>${cut([...multi].join(', '),'muted')}</div>${btn('Снять выделение','X','clear')+btn('Создать копии','CopyPlus','batch','','primary')}`;
+  if(multi.size>1){
+    const current=multi.has(selected)?v:vm([...multi][0]);
+    actions=`<div class="summary"><b>Выбрано машин · ${multi.size}</b>${cut('Настройка · '+current.name,'muted')}</div>
+      ${btn('Снять выделение','X','clear')+ruleBtn(current)+btn('Создать копии','CopyPlus','batch','','primary')}`;
+  }
   else if(v&&visible)actions=`<div class="summary">${detailLink(v)}${cut(v.rule||v.role,'muted')}</div>${capacity}<div class="toolbar">${copyBtn(v)+ruleBtn(v)+restoreBtn(v)+ic('Ellipsis','Сведения и другие действия','details',v.name)}</div>`;
   else if(v)actions=`<div class="summary muted">${visible?'':'Выбранная машина скрыта фильтром'}</div>${link('Сбросить фильтры','X','reset')}`;
   return `<section class="col dispatcher">
@@ -1014,6 +1018,13 @@ function draw(follow=false){
   drawPanel();
 }
 function receive(data){
+  if(data?.type==='selection'&&vm(data.vm)){
+    if(state.view===0&&!shown().some(v=>v.name===data.vm)){filter='all';search=''}
+    choose(data.vm,{});
+    reveal();
+    if(panel?.type==='details'&&panel.name!==selected)dialog.close();
+    return;
+  }
   if(data?.type==='progress'){
     state={...state,busy:true,active:data.active,progress:data.progress};
     const p=data.progress;
@@ -1077,7 +1088,10 @@ function choose(name,event){
 function setFilter(f,needle){
   filter=f;search=needle;multi.clear();anchor='';
   const rows=shown();
-  if(rows.length&&!rows.some(x=>x.name===selected))selected=rows[0].name;
+  if(rows.length&&!rows.some(x=>x.name===selected)){
+    selected=rows[0].name;
+    if(host)post('select',{vm:selected});
+  }
   draw();
   const table=space.querySelector('.table');
   if(table)table.scrollTop=0;
@@ -1113,7 +1127,10 @@ app.addEventListener('click',e=>{
     case 'view':return switchView(Number(value));
     case 'day':return changeDay(Number(value));
     case 'select':
-      if(e.target.closest('[data-more]')||e.detail===2)return showPanel('details',value);
+      if(e.target.closest('[data-more]')||e.detail===2){
+        choose(value,{});
+        return showPanel('details',value);
+      }
       return choose(value,e);
     case 'filter':return setFilter(value,search);
     case 'reset':return setFilter('all','');

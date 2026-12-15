@@ -146,7 +146,8 @@ internal static class Program
             settings.SetPerVm("Win10-Test", new VmSettings
             {
                 SpeedLimitMBps = 50,
-                KeepCopies = 5,
+                KeepCopies = 3,
+                DeleteBeforeBackup = true,
                 BackupRoot = @"E:\Backups\Win10",
                 UseOwnSchedule = true,
                 Schedule = ScheduleKind.Weekly,

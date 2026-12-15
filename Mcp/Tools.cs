@@ -463,6 +463,7 @@ public static class ToolRegistry
             ("enabled", Schema.Bool("Включить или выключить автобэкап ВМ.", null), false),
             ("backupRoot", Schema.Str("Папка для копий ВМ."), false),
             ("keepCopies", Schema.Int("Сколько копий хранить для ВМ.", null, 1, 999), false),
+            ("deleteBeforeBackup", Schema.Bool("Удалять старые версии до записи новой. При лимите 1 можно потерять последнюю копию.", null), false),
             ("speedLimitMBps", Schema.Int("Ограничение скорости копирования, МБ/с (0 — без ограничения).", null, 0, 100000), false),
             ("mode", Schema.Enum("Режим копирования.", new[] { "checkpoint_throttled", "vm_export", "hot_export" }), false),
             ("exportTempRoot", Schema.Str("Папка временного экспорта. Пустая строка — системная папка."), false),
@@ -504,6 +505,7 @@ public static class ToolRegistry
                 }
                 rule.BackupRoot = args["backupRoot"]?.GetValue<string>().Trim() ?? rule.BackupRoot;
                 rule.KeepCopies = args["keepCopies"]?.GetValue<int>() ?? rule.KeepCopies;
+                rule.DeleteBeforeBackup = args["deleteBeforeBackup"]?.GetValue<bool>() ?? rule.DeleteBeforeBackup;
                 rule.SpeedLimitMBps = args["speedLimitMBps"]?.GetValue<int>() ?? rule.SpeedLimitMBps;
                 rule.ExportTempRoot = args["exportTempRoot"]?.GetValue<string>().Trim() ?? rule.ExportTempRoot;
                 rule.UseProductionCheckpoint = args["useProductionCheckpoint"]?.GetValue<bool>() ?? rule.UseProductionCheckpoint;
@@ -765,6 +767,7 @@ public static class ToolRegistry
         var s = settings.ForVm(vm);
         result["backupRoot"] = s.BackupRoot;
         result["keepCopies"] = s.KeepCopies;
+        result["deleteBeforeBackup"] = s.DeleteBeforeBackup;
         result["speedLimitMBps"] = s.SpeedLimitMBps;
         result["mode"] = ModeName(s.Mode);
         result["exportTempRoot"] = s.ExportTempRoot;

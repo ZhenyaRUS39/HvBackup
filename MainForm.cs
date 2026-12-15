@@ -163,6 +163,8 @@ public sealed partial class MainForm : Form
     }
 
     // ─────────────────────────────── Интерфейс ───────────────────────────────
+    private readonly Panel _classic = new() { Dock = DockStyle.Fill };
+
     private void BuildUi()
     {
         Text = "ГиперВ Резерв";
@@ -173,9 +175,10 @@ public sealed partial class MainForm : Form
         Font = Theme.Body;
         DoubleBuffered = true;
 
-        Controls.Add(BuildContent());
-        Controls.Add(BuildCommandBar());
-        Controls.Add(BuildHeader());
+        _classic.Controls.Add(BuildContent());
+        _classic.Controls.Add(BuildCommandBar());
+        _classic.Controls.Add(BuildHeader());
+        Controls.Add(_classic);
 
         _tray = new NotifyIcon
         {
@@ -964,11 +967,17 @@ public sealed partial class MainForm : Form
     {
         try
         {
-            using var form = new VmSettingsForm(_settings, vmName) { EstimateMinutes = _history.Estimate };
+            using var form = new VmSettingsForm(_settings, vmName, _machines.Select(vm => vm.Name)) { EstimateMinutes = _history.Estimate };
             form.RefreshForecast();
             if (form.ShowDialog(this) != DialogResult.OK) return;
 
+            var switched = vmName != form.VmName;
+            vmName = form.VmName;
             SettingsStore.Save(_settings);
+            if (switched && _ready) Post(new { type = "selection", vm = vmName });
+            _selected = vmName;
+            if (_web == null)
+                foreach (ListViewItem item in _lvVms.Items) item.Selected = item.Tag as string == vmName;
             _scheduler.Recalculate();
             TrackSchedules();
             _ = ReadStorageAsync();
@@ -1119,13 +1128,13 @@ public sealed partial class MainForm : Form
     private void OpenSelectedRule()
     {
         var items = _lvVms.SelectedItems;
-        var vm = items.Count == 1 ? items[0] : _lvVms.Items.Count == 1 ? _lvVms.Items[0] : null;
+        var vm = items.Count > 0 ? items[0] : _lvVms.Items.Count > 0 ? _lvVms.Items[0] : null;
         if (vm?.Tag is string name)
         {
             OpenVmSettings(name);
             return;
         }
-        MessageBox.Show(this, "Выберите одну виртуальную машину или нажмите «Настроить» в её строке.",
+        MessageBox.Show(this, "В списке пока нет виртуальных машин. Нажмите «Обновить» и проверьте доступ к Hyper-V.",
             "Настроить бэкап", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 

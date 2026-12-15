@@ -54,6 +54,8 @@ public sealed partial class MainForm
                 _ = form.OpenWorkspaceAsync();
                 for (var i = 0; !form._ready && form._error == "" && i < 250; i++) await Task.Delay(100);
                 if (!form._ready || form._web == null) throw new InvalidOperationException("WebView2: " + form._error);
+                if (form._web.Bounds != form.ClientRectangle || form._lvVms.Visible)
+                    throw new InvalidOperationException($"Лишние панели классического окна. Рабочая область {form._web.Bounds}, окно {form.ClientRectangle}.");
                 await Task.Delay(600);
                 var text = await form._web.CoreWebView2.ExecuteScriptAsync("document.body.innerText.includes('SQL-01')");
                 if (text != "true") throw new InvalidOperationException("Данные ВМ не отобразились.");
@@ -75,6 +77,7 @@ public sealed partial class MainForm
                             return JSON.stringify(buttons.map(r => [r.left,r.top,r.width,r.height]));
                           };
                           click('select','FILES-01');
+                          if (!document.querySelector('.cmd [data-a="rule"][data-value="FILES-01"]')) return false;
                           const initial = navigation();
                           if (!initial) return false;
                           for (const v of [1,2,0]) {

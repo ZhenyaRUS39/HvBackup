@@ -4,7 +4,7 @@ namespace HvBackup;
 
 public enum RecoveryMode { Restore, Verify, Manage }
 
-/// <summary>Выбор точки возврата. Команды очистки создаются только в режиме управления.</summary>
+/// <summary>Выбор точки возврата и работа с копиями в выбранном хранилище.</summary>
 public sealed class RestoreForm : Form
 {
     private const int LabelWidth = 168;
@@ -173,12 +173,43 @@ public sealed class RestoreForm : Form
         _lv.ForeColor = Theme.Text;
         _lv.Font = Theme.Body;
         _lv.HeaderStyle = ColumnHeaderStyle.Nonclickable;
-        _lv.Columns.Add("Виртуальная машина", 185);
+        _lv.Columns.Add("Виртуальная машина", 180);
         _lv.Columns.Add("Дата копии", 146);
-        _lv.Columns.Add("Тип", 148);
-        _lv.Columns.Add("Размер", 104);
-        _lv.Columns.Add("Защита", 151);
-        _lv.Columns.Add("SHA-256", 154);
+        _lv.Columns.Add("Тип", 138);
+        _lv.Columns.Add("Размер", 94);
+        _lv.Columns.Add("Защита", 136);
+        _lv.Columns.Add("SHA-256", 150);
+        _lv.IconColumn = _lv.Columns.Count;
+        _lv.Columns.Add("", 40);
+        var trash = new Bitmap(20, 20);
+        using (var g = Graphics.FromImage(trash))
+            Glyphs.Draw(g, "trash", new RectangleF(0, 0, 20, 20), Color.FromArgb(204, 37, 49));
+        _lv.RowIcon = trash;
+        _lv.Disposed += (_, _) => trash.Dispose();
+        _lv.ClientSizeChanged += (_, _) =>
+        {
+            var fixedWidth = _lv.Columns.Cast<ColumnHeader>().Skip(1).Sum(c => c.Width);
+            _lv.Columns[0].Width = Math.Max(120, _lv.ClientSize.Width - fixedWidth - 2);
+        };
+        _lv.MouseMove += (_, e) =>
+        {
+            var overTrash = !_busy && CopyAtTrash(e.Location) != null;
+            var cursor = overTrash ? Cursors.Hand : Cursors.Default;
+            if (_lv.Cursor == cursor) return;
+            _lv.Cursor = cursor;
+            _tips.SetToolTip(_lv, overTrash ? "Удалить эту копию" : "");
+        };
+        _lv.MouseClick += async (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left && e.Clicks == 1 && CopyAtTrash(e.Location) is { } copy)
+                await ManageAsync(ManageAction.Delete, copy);
+        };
+        _lv.KeyDown += async (_, e) =>
+        {
+            if (e.KeyCode != Keys.Delete || e.Modifiers != Keys.None || _lv.SelectedItems.Count != 1) return;
+            e.SuppressKeyPress = true;
+            await ManageAsync(ManageAction.Delete, SelectedCopy());
+        };
         _lv.SelectedIndexChanged += (_, _) => OnCopySelected();
 
         card.Controls.Add(_lv);
@@ -495,7 +526,7 @@ public sealed class RestoreForm : Form
                 var check = RecoveryCheckResult.Read(copy.Folder, RecoveryCheck.Hash);
                 var status = !copy.HasManifest ? "Нет сумм" :
                     check == null ? "Не проверено" : (check.Ok ? "Да · " : "Ошибка · ") + check.When.ToLocalTime().ToString("dd.MM.yy HH:mm");
-                var item = new ListViewItem(new[] { copy.VmName, copy.CreatedText, copy.KindText, copy.SizeText, copy.Pin.Text, status })
+                var item = new ListViewItem(new[] { copy.VmName, copy.CreatedText, copy.KindText, copy.SizeText, copy.Pin.Text, status, "" })
                 { Tag = copy };
                 _lv.Items.Add(item);
                 if (string.Equals(copy.Folder, selectedFolder, StringComparison.OrdinalIgnoreCase)) item.Selected = true;
@@ -508,17 +539,25 @@ public sealed class RestoreForm : Form
 
     private enum ManageAction { Pin, Unpin, Delete, CancelPending }
 
-    private async Task ManageAsync(ManageAction action)
+    internal BackupCopyInfo? CopyAtTrash(Point point)
     {
-        if (_busy || _mode != RecoveryMode.Manage) return;
-        var copies = _lv.SelectedItems.Cast<ListViewItem>().Select(item => (BackupCopyInfo)item.Tag!).ToArray();
+        var hit = _lv.HitTest(point);
+        return hit.Item is { } row && hit.SubItem == row.SubItems[_lv.IconColumn]
+            ? row.Tag as BackupCopyInfo : null;
+    }
+
+    private async Task ManageAsync(ManageAction action, BackupCopyInfo? single = null)
+    {
+        if (_busy || (_mode != RecoveryMode.Manage && (action != ManageAction.Delete || single == null))) return;
+        BackupCopyInfo[] copies = single != null ? [single] :
+            _lv.SelectedItems.Cast<ListViewItem>().Select(item => (BackupCopyInfo)item.Tag!).ToArray();
         if (copies.Length == 0) return;
         var until = _expiry.Checked ? new DateTimeOffset(_until.Value) : (DateTimeOffset?)null;
         if (action == ManageAction.Delete)
         {
             if (copies.Any(x => x.Pin.Active))
             {
-                MessageBox.Show(this, "Среди выбранных версий есть закреплённые. Исключите их из списка или снимите защиту.", Text);
+                MessageBox.Show(this, "Копия закреплена. Снять защиту можно в разделе «Все версии».", Text);
                 return;
             }
             if (!RecoverySources.ConfirmDelete(this, copies)) return;
@@ -577,7 +616,12 @@ public sealed class RestoreForm : Form
             });
             return "";
         });
-        await ReloadAsync();
+        if (single != null && failures.Count == 0)
+        {
+            _copies.Remove(single);
+            FillList();
+        }
+        else await ReloadAsync();
         _lblPhase.Text = $"Обработано версий — {copies.Length - failures.Count} · ошибок — {failures.Count}";
         if (failures.Count != 0) MessageBox.Show(this, string.Join("\n", failures.Take(6)), Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }

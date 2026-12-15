@@ -74,4 +74,50 @@ internal static class WorkspaceTests
             !WorkspaceAlerts.Valid("http://example.org") && WorkspaceAlerts.Valid("https://example.org/hook") &&
             !WorkspaceAlerts.Valid("https://user:pass@example.org"));
     }
+
+    internal static void CheckForms(Action<string, bool> check)
+    {
+        static IEnumerable<Control> Children(Control root) =>
+            root.Controls.Cast<Control>().SelectMany(child => Children(child).Prepend(child));
+
+        Ui.Theme.Init();
+        var settings = new AppSettings();
+        settings.SetPerVm("VM-A", new VmSettings { KeepCopies = 3 });
+        settings.SetPerVm("VM-B", new VmSettings { KeepCopies = 7 });
+        using var editor = new VmSettingsForm(settings, "VM-B", ["VM-A", "VM-B", "VM-C"])
+            { ShowInTaskbar = false, StartPosition = FormStartPosition.Manual, Location = new Point(-5000, -5000) };
+        editor.Show();
+        var fields = Children(editor).ToList();
+        var vm = fields.OfType<ComboBox>().SingleOrDefault(c => c.AccessibleName == "Виртуальная машина");
+        var keep = fields.OfType<NumericUpDown>().Single(c => c.AccessibleName == "Хранить копий");
+        check("В правиле выбрана та же ВМ, что и в диспетчере", vm?.Text == "VM-B" && keep.Value == 7);
+        if (vm != null) vm.SelectedItem = "VM-A";
+        check("При смене ВМ открывается её собственный лимит", keep.Value == 3);
+        var early = fields.OfType<CheckBox>().Single(c => c.Text.StartsWith("Удалять старые копии до"));
+        check("Удаление до копирования выключено по умолчанию", !early.Checked);
+        check("Можно настроить машину без сохранённого правила", vm?.Items.Contains("VM-C") == true);
+        early.Checked = true;
+        editor.AcceptButton!.PerformClick();
+        check("Сохранение меняет только выбранную в окне ВМ",
+            settings.ForVm("VM-A").DeleteBeforeBackup && !settings.ForVm("VM-B").DeleteBeforeBackup &&
+            settings.ForVm("VM-B").KeepCopies == 7);
+
+        foreach (var mode in Enum.GetValues<RecoveryMode>())
+        {
+            using var form = new RestoreForm(settings, mode: mode)
+            {
+                SkipHostPaths = true, ShowInTaskbar = false, StartPosition = FormStartPosition.Manual,
+                Location = new Point(-5000, -5000)
+            };
+            form.Show();
+            form.ApplyPreviewData();
+            var list = Children(form).OfType<Ui.IconListView>().Single();
+            check($"Корзина в списке копий ({mode})", list.RowIcon != null && list.IconColumn > 0 &&
+                list.IconColumn < list.Columns.Count);
+            var icons = list.IconRects();
+            check($"Корзина соответствует своей строке, даже когда выделена другая ({mode})",
+                icons.Count >= 2 && ReferenceEquals(form.CopyAtTrash(new Point(icons[1].Left + 5, icons[1].Top + 5)),
+                    list.Items[1].Tag) && form.CopyAtTrash(new Point(15, icons[1].Top + 5)) == null);
+        }
+    }
 }
