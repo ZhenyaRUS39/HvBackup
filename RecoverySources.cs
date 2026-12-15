@@ -107,6 +107,12 @@ internal static class RecoverySources
 
     internal static bool ConfirmDelete(IWin32Window owner, BackupCopyInfo[] copies)
     {
+        if (copies is [var copy])
+            return MessageBox.Show(owner,
+                $"Безвозвратно удалить копию «{copy.VmName}» от {copy.CreatedText} ({copy.SizeText})?\n\n{copy.Folder}",
+                "Удалить копию", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+
         var count = copies.Select(c => c.VmName).Distinct(StringComparer.OrdinalIgnoreCase).Count();
         var bytes = copies.Sum(c => c.SizeBytes);
         using var dialog = ListDialog("Подтверждение очистки",

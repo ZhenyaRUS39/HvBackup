@@ -98,17 +98,12 @@ public sealed class IconListView : ListView
         int w = _rowIcon.Width;
         int h = _rowIcon.Height;
 
-        // значок по центру своего столбца
-        int x = 0;
-        for (int c = 0; c < _iconColumn; c++) x += Columns[c].Width;
-        x += Math.Max(0, (Columns[_iconColumn].Width - w) / 2);
-
         var top = TopIndex();
         if (top < 0) return result;
         var count = CountPerPage();
         if (count <= 0) return result;
 
-        for (int i = 0; i < count; i++)
+        for (int i = 0; i <= count; i++)
         {
             var index = top + i;
             if (index >= Items.Count) break;
@@ -117,6 +112,11 @@ public sealed class IconListView : ListView
             try { row = GetItemRect(index); }
             catch { continue; }
             if (row.Height <= 0) continue;
+            var cells = Items[index].SubItems;
+            if (_iconColumn >= cells.Count) continue;
+            var cell = cells[_iconColumn].Bounds;
+            if (cell.Width < w || cell.Left < 0 || cell.Right > ClientSize.Width) continue;
+            int x = cell.Left + (cell.Width - w) / 2;
 
             // координаты строки уже отсчитываются от начала окна списка
             // (заголовок колонок учтён), поэтому дополнительных сдвигов не нужно

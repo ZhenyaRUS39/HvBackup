@@ -83,6 +83,9 @@ public sealed class AppSettings : ScheduleSettings
     /// <summary>Сколько копий хранить на каждую ВМ (лишние самые старые удаляются).</summary>
     public int KeepCopies { get; set; } = 3;
 
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool DeleteBeforeBackup { get; private set; }
+
     /// <summary>Ограничение скорости копирования, МБ/с. 0 — без ограничения.</summary>
     public int SpeedLimitMBps { get; set; } = 100;
 
@@ -281,6 +284,7 @@ public sealed class AppSettings : ScheduleSettings
     {
         var v = PerVmSettings(vmName);
         var s = Clone();
+        s.DeleteBeforeBackup = v?.DeleteBeforeBackup == true;
         s.Schedule = ScheduleKind.Disabled;
         s.RunOnStart = v?.RunOnStart == true;
         s.NetworkEnabled = v?.NetworkEnabled == true;
@@ -328,6 +332,9 @@ public sealed class VmSettings : ScheduleSettings
 
     /// <summary>Сколько копий хранить.</summary>
     public int? KeepCopies { get; set; }
+
+    /// <summary>Освободить место до записи новой версии в каждое хранилище.</summary>
+    public bool DeleteBeforeBackup { get; set; }
 
     /// <summary>Режим копирования.</summary>
     public CopyMode? Mode { get; set; }

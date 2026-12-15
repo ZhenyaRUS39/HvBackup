@@ -293,8 +293,10 @@ public static class McpSelfTest
             Set("""{"vm":"A","kind":"daily","secondTime":""}""").Ok &&
             Call("get_schedule", """{"vm":"A"}""").Data?["schedule"]?["secondTime"]?.ToString() == "" &&
             settings.ForVm("B").Schedule == ScheduleKind.Weekly);
-        var update = Update("""{"vm":"A","enabled":false,"keepCopies":7,"runOnStart":true,"ftpEnabled":true,"exportTempRoot":"D:\\Temp"}""");
+        var update = Update("""{"vm":"A","enabled":false,"keepCopies":7,"deleteBeforeBackup":true,"runOnStart":true,"ftpEnabled":true,"exportTempRoot":"D:\\Temp"}""");
         var rule = Call("get_settings", """{"vm":"A"}""").Data;
+        check("Предварительная очистка включена только для выбранной ВМ",
+            rule?["deleteBeforeBackup"]?.GetValue<bool>() == true && !settings.ForVm("B").DeleteBeforeBackup);
         check("параметры и включение применяются только к выбранной ВМ",
             update.Ok && rule?["enabled"]?.GetValue<bool>() == false && rule["keepCopies"]?.GetValue<int>() == 7 &&
             rule["runOnStart"]?.GetValue<bool>() == true && rule["ftpEnabled"]?.GetValue<bool>() == true &&

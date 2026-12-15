@@ -20,6 +20,7 @@ public static class SelfTest
         TestThrottledCopy();
         TestUnlimitedCopy();
         TestRotation();
+        TestEarlyRotation();
         TestScheduler();
         TestWeeklyDays();
         TestTwoRuns();
@@ -57,6 +58,9 @@ public static class SelfTest
         TestSettingsReload();
         TestHyperVAccess();
         TestMcp();
+        // Создание форм устанавливает контекст WinForms. После него не блокируем
+        // UI-поток синхронным ожиданием сетевых тестов.
+        WorkspaceTests.CheckForms((name, ok) => Check(name, ok));
 
         AppLog.Out();
         AppLog.Out($"ИТОГО: успешно {_passed}, с ошибками {_failed}");
@@ -173,6 +177,63 @@ public static class SelfTest
         {
             try { Directory.Delete(dir, true); } catch { }
         }
+    }
+
+    private static void TestEarlyRotation()
+    {
+        var root = Directory.CreateTempSubdirectory("hv-early-");
+        try
+        {
+            const string vm = "Early-VM";
+            var settings = new AppSettings { BackupRoot = root.FullName };
+            var rule = new VmSettings { KeepCopies = 3 };
+            settings.SetPerVm(vm, rule);
+            var folder = Directory.CreateDirectory(Path.Combine(root.FullName, vm)).FullName;
+            var next = Path.Combine(folder, "2026-02-04_00-00-00");
+            int Prepare(string kind = "disk", bool cancelled = false) =>
+                new BackupEngine(settings.ForVm(vm), _ => { }, _ => { })
+                    .MakeRoom(vm, kind, next, new CancellationToken(cancelled));
+            var first = CreateRotationCopy(folder, "2026-02-01_00-00-00", vm);
+            var second = CreateRotationCopy(folder, "2026-02-02_00-00-00", vm);
+            var third = CreateRotationCopy(folder, "2026-02-03_00-00-00", vm);
+            CreateRotationExclusions(folder);
+            Check("Без галочки старые версии остаются до успешной записи", Prepare() == 0 && Directory.Exists(first));
+            rule.DeleteBeforeBackup = true;
+            var saved = System.Text.Json.JsonSerializer.Serialize(settings);
+            var loaded = System.Text.Json.JsonSerializer.Deserialize<AppSettings>(saved)!;
+            Check("Порядок удаления сохраняется только для этой ВМ",
+                loaded.ForVm(vm).DeleteBeforeBackup && !loaded.ForVm("Other").DeleteBeforeBackup);
+            try { Prepare(cancelled: true); } catch (OperationCanceledException) { }
+            Check("Отмена до записи не удаляет копии", Directory.Exists(first));
+            CopySafety.SetPin(first, null);
+            Check("Закреплённую версию и две последние не трогаем", Prepare() == 0 &&
+                Directory.Exists(first) && Directory.Exists(second) && Directory.Exists(third));
+            CopySafety.ClearPin(first);
+            using (File.Open(Path.Combine(first, "Virtual Hard Disks", "VM.vhdx"), FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                var blocked = false;
+                try { Prepare(); } catch (IOException) { blocked = true; }
+                Check("Ошибка очистки останавливает запись без удаления более свежих версий",
+                    blocked && Directory.Exists(second) && Directory.Exists(third));
+            }
+            CreateRotationCopy(folder, "2026-02-01_00-00-00", vm);
+            Check("При лимите 3 до записи остаются две новейшие копии без четвёртой",
+                Prepare() == 1 && !Directory.Exists(first) && Directory.Exists(second) &&
+                Directory.Exists(third) && !Directory.Exists(next));
+            Check("Повтор после сбоя не удаляет ещё одну версию", Prepare() == 0 && Directory.Exists(second));
+            rule.KeepCopies = 2;
+            Check("Перед записью на NAS освобождается место под одну версию",
+                Prepare("nas") == 1 && !Directory.Exists(second) && Directory.Exists(third));
+            rule.KeepCopies = 1;
+            rule.FtpEnabled = true;
+            CopySafety.WriteManifestAsync(third, CancellationToken.None).GetAwaiter().GetResult();
+            DestinationStore.Begin(settings.ForVm(vm), vm, third);
+            Check("Копия в очереди отправки защищена и при лимите 1", Prepare() == 0 && Directory.Exists(third));
+            DestinationStore.CancelPending(vm, third);
+            Check("При явном выборе и лимите 1 освобождается последнее место",
+                Prepare() == 1 && !Directory.Exists(third) && Directory.Exists(Path.Combine(folder, "2027-01-04_00-00-00")));
+        }
+        finally { root.Delete(true); }
     }
 
     private static string CreateRotationCopy(string root, string name, string vmName = "VM", CopyMode mode = CopyMode.HotExport)
@@ -1406,6 +1467,22 @@ public static class SelfTest
                 .GetAwaiter().GetResult();
             Check("после ошибки FTP загрузка и ротация возобновляются",
                 !Directory.Exists(failed) && HasLatestRotationCopies(remote, 5));
+
+            var early = new VmSettings { FtpEnabled = true, DeleteBeforeBackup = true };
+            settings.SetPerVm("VM", early);
+            engine = new BackupEngine(settings.ForVm("VM"), _ => { }, _ => { });
+            server.RejectUploadName = "VM.vhdx";
+            var sixth = CreateRotationCopy(local, "2026-01-01_06-00-00");
+            var interrupted = new BackupResult { Folder = sixth };
+            engine.CompleteCopyAsync(vm, interrupted, CancellationToken.None).GetAwaiter().GetResult();
+            Check("FTP освобождает место до передачи, при ошибке исходник сохранён",
+                !interrupted.Ok && Directory.Exists(sixth) && Directory.GetDirectories(remote, "2026-*").Length == 1 &&
+                Directory.Exists(Path.Combine(remote, "2026-01-01_05-00-00")));
+            Check("Счётчик FTP актуален даже при сбое после очистки",
+                DestinationStore.Snapshot(settings, "VM").Single(d => d.Kind == "ftp").Count == 1);
+            server.RejectUploadName = null;
+            engine.CompleteCopyAsync(vm, new BackupResult { Folder = sixth }, CancellationToken.None).GetAwaiter().GetResult();
+            Check("При повторе FTP вторая старая копия не удаляется", HasLatestRotationCopies(remote, 6));
         }
         catch (Exception ex)
         {

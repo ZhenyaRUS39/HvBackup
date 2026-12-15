@@ -165,6 +165,9 @@ public sealed class BackupEngine
                 throw new IOException("Папка копии уже существует: " + folder);
             Directory.CreateDirectory(folder);
             work = result.Folder = folder;
+            if (_eff.KeepLocalCopy || !DestinationStore.Remotes(_eff).Any())
+                result.RemovedOld = MakeRoom(vm.Name, "disk", work, ct);
+            ct.ThrowIfCancellationRequested();
 
             if (_eff.Mode == CopyMode.VmExport || _eff.Mode == CopyMode.HotExport)
                 await ExportModeAsync(vm, work, result, ct);
@@ -403,8 +406,9 @@ public sealed class BackupEngine
             }
             else
             {
-                result.RemovedOld = Rotate(parent, _eff.KeepCopies, vm, Path.GetFileName(work));
-                if (result.RemovedOld > 0) _log($"Удалено старых копий: {result.RemovedOld}.");
+                var removed = Rotate(parent, _eff.KeepCopies, vm, Path.GetFileName(work));
+                result.RemovedOld += removed;
+                if (removed > 0) _log($"Удалено старых копий: {removed}.");
             }
             DestinationStore.Record(_eff, vm, "disk", DestinationStore.Scan(parent, vm));
         }
@@ -468,8 +472,12 @@ public sealed class BackupEngine
                 await CopySafety.VerifyManifestAsync(dest, ct);
             }
             else
+            {
+                MakeRoom(vm, "nas", dest, ct);
+                ct.ThrowIfCancellationRequested();
                 await NetworkShare.MirrorAsync(work, dest, LimitBytes,
                     new MirrorProgress(this, "Копирование в сетевую папку", _progressTotal), ct);
+            }
 
             _log($"Скопировано в сетевую папку: {dest}");
             var removed = Rotate(folder, _eff.KeepCopies, vm, Path.GetFileName(work));
@@ -495,24 +503,48 @@ public sealed class BackupEngine
             _log("FTP: копия уже загружена, повторная передача не требуется.");
         }
         else
+        {
+            if (_eff.DeleteBeforeBackup)
+            {
+                var previous = await FtpCopiesAsync(ftp, root, vm, ct);
+                var count = previous.Count;
+                try
+                {
+                    await RotateFtpAsync(ftp, root, previous, name, before: true, ct);
+                }
+                finally
+                {
+                    if (previous.Count != count)
+                        DestinationStore.Record(_eff, vm, "ftp", previous.Select(c => c.Name));
+                }
+            }
+            ct.ThrowIfCancellationRequested();
             await UploadFtpAsync(ftp, work, remote, ct);
+        }
 
         var copies = await FtpCopiesAsync(ftp, root, vm, ct);
         if (!copies.Any(c => c.Name == name))
             throw new IOException("FTP не подтвердил наличие полной копии.");
-        foreach (var old in copies.Skip(Math.Max(1, _eff.KeepCopies)).ToList())
+        await RotateFtpAsync(ftp, root, copies, name, before: false, ct);
+        DestinationStore.Record(_eff, vm, "ftp", copies.Select(c => c.Name), sentFolder: work);
+    }
+
+    private async Task RotateFtpAsync(FtpClient ftp, string root, List<(string Name, bool Pinned)> copies,
+        string name, bool before, CancellationToken ct)
+    {
+        var keep = Math.Max(1, _eff.KeepCopies) - (before ? 1 : 0);
+        foreach (var old in copies.Skip(keep).Reverse().ToArray())
         {
             ct.ThrowIfCancellationRequested();
-            if (old.Pinned || old.Name == name) continue;
+            if (old.Pinned || old.Name == name || before && string.CompareOrdinal(old.Name, name) >= 0) continue;
             try
             {
                 await ftp.DeleteDirectoryAsync(CombineRemote(root, old.Name), backupRoot: true);
                 copies.Remove(old);
                 _log($"FTP: удалена старая копия {old.Name}.");
             }
-            catch (Exception ex) { _log($"FTP: не удалось удалить старую копию {old.Name}: {ex.Message}"); }
+            catch (Exception ex) when (!before) { _log($"FTP: не удалось удалить старую копию {old.Name}: {ex.Message}"); }
         }
-        DestinationStore.Record(_eff, vm, "ftp", copies.Select(c => c.Name), sentFolder: work);
     }
 
     private async Task UploadFtpAsync(FtpClient ftp, string work, string remote, CancellationToken ct)
@@ -532,7 +564,7 @@ public sealed class BackupEngine
                 _log($"FTP: загружен {relative} ({ThrottledCopier.FormatBytes(file.Length)}).");
             }
             ct.ThrowIfCancellationRequested();
-            // До публикации и ротации прочитать содержимое обратно, не создавая локальный дубликат.
+            // До публикации прочитать содержимое обратно, не создавая локальный дубликат.
             Phase("Сверка SHA-256 на FTP");
             await CopySafety.VerifyFtpAsync(ftp, work, partial, ct);
             ct.ThrowIfCancellationRequested();
@@ -1064,21 +1096,51 @@ public sealed class BackupEngine
             RestoreScript.BuildReadme(vm.Name, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), consistency, specs, topFile));
     }
 
+    // Занимаем одно место в лимите для входящей версии. При повторе после сбоя
+    // свободное место уже есть, поэтому ещё одну старую версию не удаляем.
+    internal int MakeRoom(string vm, string kind, string target, CancellationToken ct)
+    {
+        if (!_eff.DeleteBeforeBackup) return 0;
+        ct.ThrowIfCancellationRequested();
+        var folder = Path.GetDirectoryName(target)!;
+        if (!Directory.Exists(folder)) return 0;
+        var removed = 0;
+        try
+        {
+            foreach (var old in RotationCandidates(folder, Math.Max(1, _eff.KeepCopies) - 1, vm, null))
+            {
+                // Старое задание из очереди не должно вытеснять более свежую копию.
+                if (string.CompareOrdinal(old.Name, Path.GetFileName(target)) >= 0) continue;
+                ct.ThrowIfCancellationRequested();
+                old.Delete(true);
+                removed++;
+                _log($"До записи новой копии удалена старая: {old.FullName}.");
+            }
+        }
+        finally
+        {
+            if (removed > 0) DestinationStore.Record(_eff, vm, kind, DestinationStore.Scan(folder, vm));
+        }
+        return removed;
+    }
+
+    private static IEnumerable<DirectoryInfo> RotationCandidates(string vmFolder, int keep, string vmName, string? preserve)
+    {
+        // Защита не должна приводить к удалению более свежей версии вместо защищённой.
+        foreach (var d in CompletedCopies(vmFolder, vmName).Skip(keep).Reverse())
+            if (d.Name != preserve && !CopySafety.IsPinned(d.FullName) && !DestinationStore.IsPending(vmName, d.FullName))
+                yield return d;
+    }
+
     /// <summary>Удаляет старые копии, оставляя keep последних.</summary>
     public static int Rotate(string vmFolder, int keep, string vmName, string? preserve = null)
     {
         if (!Directory.Exists(vmFolder)) return 0;
-        keep = Math.Max(1, keep);
-
-        var dirs = CompletedCopies(vmFolder, vmName);
-
         var removed = 0;
-        foreach (var d in dirs.Skip(keep))
+        foreach (var d in RotationCandidates(vmFolder, Math.Max(1, keep), vmName, preserve))
         {
             try
             {
-                if (d.Name == preserve || CopySafety.IsPinned(d.FullName) ||
-                    DestinationStore.IsPending(vmName, d.FullName)) continue;
                 d.Delete(true);
                 removed++;
             }

@@ -6,8 +6,12 @@ namespace HvBackup;
 public sealed class VmSettingsForm : Form
 {
     private readonly AppSettings _settings;
-    private readonly string _vmName;
-    private readonly VmSettings _rule;
+    private string _vmName;
+    private VmSettings _rule;
+    private readonly ComboBox _machine = Choice("Виртуальная машина");
+    private bool _loadingRule;
+    private object[] _loadedValues = [];
+    internal string VmName => _vmName;
 
     private readonly TableLayoutPanel _table = new()
     {
@@ -38,6 +42,8 @@ public sealed class VmSettingsForm : Form
     private readonly ModernTextBox _txtPath = Field("Папка для копий");
     private readonly ModernTextBox _txtExportTemp = Field("Папка временного экспорта");
     private readonly NumericUpDown _numKeep = Number("Хранить копий", 1, 999);
+    private readonly CheckBox _deleteBefore = Check("Удалять старые копии до записи новой при достижении лимита");
+    private readonly Label _rotationHint = Hint("");
     private readonly NumericUpDown _numSpeed = Number("Скорость в МБ/с", 0, 100000);
     private readonly CheckBox _chkNetwork = Check("Сеть (UNC)");
     private readonly ModernTextBox _txtNetwork = Field("Сетевая папка");
@@ -48,14 +54,18 @@ public sealed class VmSettingsForm : Form
     private RoundedButton _browseNetwork = null!;
     private RoundedButton _browseTemp = null!;
 
-    public VmSettingsForm(AppSettings settings, string vmName)
+    public VmSettingsForm(AppSettings settings, string vmName, IEnumerable<string>? machines = null)
     {
         _settings = settings;
         _vmName = vmName;
         _rule = settings.CreateRule(vmName);
+        _machine.Items.AddRange((machines ?? settings.PerVm.Keys).Prepend(vmName)
+            .Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.CurrentCultureIgnoreCase).ToArray());
+        _machine.SelectedItem = vmName;
         BuildUi();
         LoadValues();
 
+        _machine.SelectedIndexChanged += ChangeMachine;
         _chkAutoBackup.CheckedChanged += UpdateState;
         _chkRunOnStart.CheckedChanged += UpdateState;
         _cmbKind.SelectedIndexChanged += UpdateState;
@@ -67,6 +77,7 @@ public sealed class VmSettingsForm : Form
         _cmbMode.SelectedIndexChanged += UpdateState;
         _numSpeed.ValueChanged += UpdateState;
         _numKeep.ValueChanged += UpdateState;
+        _deleteBefore.CheckedChanged += UpdateState;
         _chkNetwork.CheckedChanged += UpdateState;
         _chkFtp.CheckedChanged += UpdateState;
         UpdateState();
@@ -80,7 +91,7 @@ public sealed class VmSettingsForm : Form
         MinimizeBox = false;
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(720, 652);
+        ClientSize = new Size(760, 740);
         MinimumSize = new Size(660, 410);
         Font = Theme.Body;
         BackColor = Theme.Window;
@@ -93,6 +104,7 @@ public sealed class VmSettingsForm : Form
         _table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 92));
 
         _chkAutoBackup.Font = Theme.BodyBold;
+        AddRow(Caption("Виртуальная машина"), _machine, 38);
         AddRow(null, Inline(_chkAutoBackup, _chkRunOnStart), 32);
         AddRow(Caption("Расписание"), _cmbKind);
         AddRow(_intervalLabel, _numEvery, 0);
@@ -110,6 +122,9 @@ public sealed class VmSettingsForm : Form
         AddRow(Caption(""), _chkProduction, 28);
         AddRow(Caption("Папка для копий"), _txtPath, 36, Browse(_txtPath));
         AddRow(Caption("Хранить копий"), Inline(_numKeep, _retention));
+        AddRow(Caption(""), _deleteBefore, 28);
+        _rotationHint.ForeColor = Theme.Danger;
+        AddRow(null, _rotationHint, 0);
         AddRow(Caption("Скорость, МБ/с"), Inline(_numSpeed, Hint("0 — без ограничения")));
         _browseTemp = Browse(_txtExportTemp);
         AddRow(Caption("Временный экспорт"), _txtExportTemp, 36, _browseTemp);
@@ -146,8 +161,35 @@ public sealed class VmSettingsForm : Form
         ResumeLayout(true);
     }
 
+    private object[] EditorValues() =>
+    [
+        _chkAutoBackup.Checked, _chkRunOnStart.Checked, _cmbKind.SelectedIndex, _numEvery.Value,
+        _first.Value, _chkSecond.Checked, _second.Value, string.Join(",", _days.SelectedDays),
+        _cmbMode.SelectedIndex, _chkProduction.Checked, _txtPath.Text, _txtExportTemp.Text, _numKeep.Value,
+        _deleteBefore.Checked, _numSpeed.Value, _chkNetwork.Checked, _txtNetwork.Text, _chkFtp.Checked,
+        _txtFtpDir.Text, _chkKeepLocal.Checked
+    ];
+
+    private void ChangeMachine(object? sender, EventArgs e)
+    {
+        if (_machine.SelectedItem is not string name || name == _vmName) return;
+        if (!EditorValues().SequenceEqual(_loadedValues) && MessageBox.Show(this,
+            $"Перейти к «{name}» и сбросить несохранённые изменения для «{_vmName}»?",
+            Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            _machine.SelectedItem = _vmName;
+            return;
+        }
+        _vmName = name;
+        _rule = _settings.CreateRule(name);
+        Text = $"Правило резервного копирования — {name}";
+        LoadValues();
+        UpdateState();
+    }
+
     private void LoadValues()
     {
+        _loadingRule = true;
         _chkAutoBackup.Checked = _settings.SelectedVms.Contains(_vmName, StringComparer.OrdinalIgnoreCase);
         _chkRunOnStart.Checked = _rule.RunOnStart == true;
         _cmbKind.SelectedIndex = Enum.IsDefined(_rule.Schedule) ? (int)_rule.Schedule : (int)ScheduleKind.Disabled;
@@ -168,16 +210,20 @@ public sealed class VmSettingsForm : Form
         _txtPath.Text = _rule.BackupRoot;
         _txtExportTemp.Text = _rule.ExportTempRoot ?? "";
         _numKeep.Value = Math.Clamp(_rule.KeepCopies ?? 3, 1, 999);
+        _deleteBefore.Checked = _rule.DeleteBeforeBackup;
         _numSpeed.Value = Math.Clamp(_rule.SpeedLimitMBps ?? 0, 0, 100000);
         _chkNetwork.Checked = _rule.NetworkEnabled == true;
         _txtNetwork.Text = _rule.NetworkPath;
         _chkFtp.Checked = _rule.FtpEnabled == true;
         _txtFtpDir.Text = _rule.FtpRemoteDir;
         _chkKeepLocal.Checked = _rule.KeepLocalCopy == true;
+        _loadingRule = false;
+        _loadedValues = EditorValues();
     }
 
     private void UpdateState(object? sender = null, EventArgs? e = null)
     {
+        if (_loadingRule) return;
         _rule.Schedule = (ScheduleKind)_cmbKind.SelectedIndex;
         _rule.EveryMinutes = (int)_numEvery.Value;
         _rule.Hour = _first.Value.Hour;
@@ -220,6 +266,10 @@ public sealed class VmSettingsForm : Form
         _retention.Text = copiesPerWeek > 0 && _chkAutoBackup.Checked
             ? $"≈ {7 * (double)_numKeep.Value / copiesPerWeek:0.#} сут. при успешных запусках по графику"
             : "Самые старые копии удаляются первыми.";
+        _rotationHint.Visible = _deleteBefore.Checked;
+        _rotationHint.Text = _numKeep.Value == 1
+            ? "При лимите 1 удалится единственная копия. В случае сбоя копий может не остаться."
+            : "При сбое удалённая копия не вернётся. Лимит действует отдельно на диске, NAS и FTP.";
         _overlap.Text = error == null && _chkAutoBackup.Checked && timed ? ForecastConflict() : "";
         _overlap.Visible = _overlap.Text.Length > 0;
     }
@@ -279,6 +329,7 @@ public sealed class VmSettingsForm : Form
         _rule.BackupRoot = _txtPath.Text.Trim();
         _rule.ExportTempRoot = _txtExportTemp.Text.Trim();
         _rule.KeepCopies = (int)_numKeep.Value;
+        _rule.DeleteBeforeBackup = _deleteBefore.Checked;
         _rule.SpeedLimitMBps = (int)_numSpeed.Value;
         _rule.NetworkEnabled = _chkNetwork.Checked;
         _rule.NetworkPath = _txtNetwork.Text.Trim();
