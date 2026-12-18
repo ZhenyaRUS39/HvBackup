@@ -91,6 +91,7 @@ public sealed class Job
 /// <summary>Хранилище фоновых операций.</summary>
 public sealed class JobRunner
 {
+    internal event Action<Job, BackupResult?>? BackupChanged;
     private readonly ConcurrentDictionary<string, Job> _jobs = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<string> _order = new();
 
@@ -122,8 +123,11 @@ public sealed class JobRunner
         {
             _order.Add(job.Id);
             // history не растёт бесконечно
-            while (_order.Count > 50) _jobs.TryRemove(_order[0], out _);
-            if (_order.Count > 50) _order.RemoveAt(0);
+            if (_order.Count > 50)
+            {
+                _jobs.TryRemove(_order[0], out _);
+                _order.RemoveAt(0);
+            }
         }
 
         var engine = new BackupEngine(
@@ -131,6 +135,7 @@ public sealed class JobRunner
             message => AppLog.Info(message),
             progress => job.ReportProgress(progress));
 
+        BackupChanged?.Invoke(job, null);
         _ = Task.Run(async () =>
         {
             try
@@ -143,6 +148,7 @@ public sealed class JobRunner
                 AppLog.Error("Ошибка фонового копирования: " + ex.Message);
                 job.Finish(new BackupResult { Ok = false, Error = ex.Message });
             }
+            BackupChanged?.Invoke(job, job.Result);
         });
 
         return job;

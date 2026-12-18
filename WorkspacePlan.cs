@@ -4,14 +4,15 @@ using System.Text.Json;
 
 namespace HvBackup;
 
-internal sealed record PendingJob(string Vm, string Kind)
+internal sealed record PendingJob(string Vm, string Kind, string? RequestId = null)
 {
-    public string Id { get; } = Guid.NewGuid().ToString("N");
+    public string Id { get; init; } = Guid.NewGuid().ToString("N");
     public bool Retry => Kind is "nas" or "ftp";
     public string Label => Kind switch
     {
         "nas" => "Повтор отправки на NAS", "ftp" => "Повтор отправки на FTP",
         "schedule" => "По расписанию", "startup" => "При запуске", "catchup" => "Пропущенная копия",
+        "mqtt" => "Запуск по MQTT", "mcp" => "Запуск через MCP",
         _ => "Ручной запуск"
     };
 }
@@ -20,12 +21,12 @@ internal sealed class BackupQueue
 {
     private readonly List<PendingJob> _items = [];
     public IReadOnlyList<PendingJob> Items => _items;
-    public bool Add(string vm, string kind)
+    public bool Add(string vm, string kind) => Add(new PendingJob(vm, kind));
+    public bool Add(PendingJob job)
     {
-        if (string.IsNullOrWhiteSpace(vm)) return false;
-        var job = new PendingJob(vm, kind);
-        if (_items.Any(j => j.Vm.Equals(vm, StringComparison.OrdinalIgnoreCase) &&
-            (job.Retry ? j.Kind == kind : !j.Retry))) return false;
+        if (string.IsNullOrWhiteSpace(job.Vm)) return false;
+        if (_items.Any(j => j.Vm.Equals(job.Vm, StringComparison.OrdinalIgnoreCase) &&
+            (job.Retry ? j.Kind == job.Kind : !j.Retry))) return false;
         _items.Add(job);
         return true;
     }
@@ -37,6 +38,16 @@ internal sealed class BackupQueue
         return job;
     }
     public bool Remove(string id) => _items.RemoveAll(j => j.Id == id) > 0;
+
+    public MqttAck StartFromMqtt(MqttStart request, IEnumerable<string> machines, PendingJob? active)
+    {
+        var vm = machines.FirstOrDefault(name => name.Equals(request.Vm, StringComparison.OrdinalIgnoreCase));
+        if (vm == null) return request.Reject("unknown_vm");
+        var job = new PendingJob(vm, "mqtt", request.RequestId);
+        if (active?.Vm.Equals(vm, StringComparison.OrdinalIgnoreCase) == true || !Add(job))
+            return request.Reject("busy");
+        return new MqttAck(request.RequestId, vm, job.Id, null);
+    }
 }
 
 internal sealed record DaySlot(int Start, int Length, string State, string Label)

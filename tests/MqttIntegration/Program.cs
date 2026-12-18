@@ -1,0 +1,158 @@
+using System.Buffers;
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using HvBackup;
+using MQTTnet;
+using MQTTnet.Formatter;
+using MQTTnet.Protocol;
+using MQTTnet.Server;
+
+using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+var ct = deadline.Token;
+var port = FreePort();
+var tlsPort = FreePort();
+while (tlsPort == port) tlsPort = FreePort();
+using var key = RSA.Create(2048);
+var csr = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+using var generated = csr.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+// Schannel на Windows требует доступный закрытый ключ. Сертификат не добавляется в доверенные.
+using var cert = new X509Certificate2(generated.Export(X509ContentType.Pfx));
+var config = new MqttSettings
+{
+    Host = "127.0.0.1", Port = port, Tls = false, Publish = true, AllowStart = true,
+    Username = "backup", PasswordProtected = Dpapi.Protect("test-password"), Topic = "hvbackup/test"
+};
+var serverOptions = new MqttServerOptionsBuilder().WithDefaultEndpoint()
+    .WithDefaultEndpointBoundIPAddress(IPAddress.Loopback)
+    .WithDefaultEndpointBoundIPV6Address(IPAddress.IPv6Loopback)
+    .WithDefaultEndpointPort(port)
+    .WithEncryptedEndpoint().WithEncryptedEndpointBoundIPAddress(IPAddress.Loopback)
+    .WithEncryptedEndpointBoundIPV6Address(IPAddress.IPv6Loopback)
+    .WithEncryptedEndpointPort(tlsPort).WithEncryptionCertificate(cert).Build();
+using var broker = new MqttServerFactory().CreateMqttServer(serverOptions);
+broker.ValidatingConnectionAsync += e =>
+{
+    if (e.UserName != "backup" || e.Password != "test-password")
+        e.ReasonCode = MqttConnectReasonCode.BadUserNameOrPassword;
+    return Task.CompletedTask;
+};
+var received = new ConcurrentQueue<(string Topic, string Payload)>();
+broker.InterceptingPublishAsync += e =>
+{
+    var msg = e.ApplicationMessage;
+    received.Enqueue((msg.Topic, Encoding.UTF8.GetString(msg.Payload.ToArray())));
+    return Task.CompletedTask;
+};
+await broker.StartAsync();
+await MqttLink.ProbeAsync(config, ct);
+var wrong = false;
+try { await MqttLink.ProbeAsync(config with { Username = "invalid" }, ct); }
+catch { wrong = true; }
+Require(wrong, "broker rejects wrong credentials");
+var invalidTls = false;
+try { await MqttLink.ProbeAsync(config with { Tls = true, Port = tlsPort }, ct); }
+catch (Exception e) when (e.GetBaseException() is System.Security.Authentication.AuthenticationException) { invalidTls = true; }
+Require(invalidTls, "untrusted TLS certificate rejected");
+using var sender = new MqttClientFactory().CreateMqttClient();
+var publisher = new MqttClientOptionsBuilder().WithTcpServer(config.Host, port).WithClientId("sender")
+    .WithProtocolVersion(MqttProtocolVersion.V311).WithCredentials("backup","test-password").Build();
+await sender.ConnectAsync(publisher, ct);
+const string command = """{"vm":"Файлы","requestId":"start-42"}""";
+await Send(command, true);
+var queue = new BackupQueue();
+var accepted = 0;
+MqttAck Submit(MqttStart request)
+{
+    var answer = queue.StartFromMqtt(request, ["Файлы"], null);
+    if (answer.Accepted) Interlocked.Increment(ref accepted);
+    return answer;
+}
+var link = new MqttLink(config, action => action(), Submit);
+try
+{
+    link.Status(new { state = "idle", vms = new[] { "Файлы" } });
+    await Until(() => Seen("availability", "online") && Seen("status", "idle"));
+    await Send("""{"vm":"missing","requestId":"unknown"}""");
+    await Until(() => Seen("ack", "unknown_vm"));
+    Require(accepted == 0, "retained and unknown commands cannot start jobs");
+    await Send("""{"vm":"Файлы","path":"D:/other"}""");
+    await Until(() => Seen("ack", "invalid_payload"));
+    await Send(command);
+    await Until(() => Seen("ack", @"""accepted"":true"));
+    await Send("""{"vm":"Файлы","requestId":"other-request"}""");
+    await Until(() => Seen("ack", "busy"));
+    await Send("""{"vm":"Other","requestId":"start-42"}""");
+    await Until(() => Seen("ack", "request_id_conflict"));
+    var job = queue.Take() ?? throw new Exception("job missing");
+    Require(job.Kind == "mqtt" && job.Vm == "Файлы" && job.RequestId == "start-42" &&
+        Seen("ack", job.Id), "MQTT goes through the queue and returns the job id");
+    link.Event("started", job);
+    link.Event("succeeded", job, new BackupResult { Ok = true, Bytes = 123 });
+    await Until(() => Seen("events", "started") && Seen("events", "succeeded"));
+    var retained = await broker.GetRetainedMessagesAsync();
+    Require(retained.Any(x => x.Topic == config.Topic + "/status") && retained.Any(x => x.Topic == config.Topic + "/availability") &&
+        !retained.Any(x => x.Topic == config.Topic + "/events" || x.Topic == config.Topic + "/ack"), "retained status, transient events and replies");
+    await Send(command);
+    await Until(() => Seen("ack", @"""duplicate"":true"));
+    Require(accepted == 1, "duplicate id cannot start a second job after completion");
+    await broker.DisconnectClientAsync(config.ClientId, new MqttServerClientDisconnectOptionsBuilder().Build());
+    await Until(() => received.Count(x => x.Topic == config.Topic + "/availability" && x.Payload == "online") >= 2);
+    await Send(command);
+    await Until(() => received.Count(x => x.Topic == config.Topic + "/ack" && x.Payload.Contains("duplicate\":true")) >= 2);
+    Require(accepted == 1, "reconnect, resubscription and duplicate protection");
+    await Send("", true);
+}
+finally { await link.DisposeAsync(); }
+var offline = await broker.GetRetainedMessageAsync(config.Topic + "/availability");
+Require(offline != null && Encoding.UTF8.GetString(offline.Payload.ToArray()) == "offline", "offline after shutdown");
+var readOnly = new MqttLink(config with { AllowStart = false }, a => a(), Submit);
+try
+{
+    readOnly.Status(new { state = "read_only" });
+    await Until(() => Seen("status", "read_only"));
+    await Send("""{"vm":"Файлы","requestId":"ignored"}""");
+    await Task.Delay(300, ct);
+    Require(accepted == 1 && !Seen("ack", "ignored"), "read-only connection");
+    Require(received.All(x => !x.Payload.Contains("test-password")), "no password in messages");
+}
+finally { await readOnly.DisposeAsync(); }
+var commandOnly = new MqttLink(config with { Publish = false }, a => a(), Submit);
+try
+{
+    await Until(() => commandOnly.State == "Подключено");
+    commandOnly.Status(new { state = "silent" });
+    commandOnly.Event("started", new PendingJob("silent", "manual"));
+    await Send("""{"vm":"Файлы","requestId":"silent-mode"}""");
+    await Until(() => Seen("ack", "silent-mode"));
+    Require(accepted == 2 && !Seen("status", "silent") && !Seen("events", "silent"), "commands without telemetry");
+}
+finally { await commandOnly.DisposeAsync(); }
+await broker.StopAsync(new MqttServerStopOptionsBuilder().Build());
+Console.WriteLine("PASS MQTT integration");
+
+async Task Send(string json, bool retain = false) =>
+    await sender.PublishAsync(new MqttApplicationMessageBuilder().WithTopic(config.Topic + "/command/start")
+        .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce).WithRetainFlag(retain).WithPayload(json).Build(), ct);
+
+bool Seen(string topic, string value) => received.Any(x => x.Topic == config.Topic + "/" + topic && x.Payload.Contains(value));
+async Task Until(Func<bool> predicate)
+{
+    while (!predicate()) await Task.Delay(40, ct);
+}
+
+static int FreePort()
+{
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    return ((IPEndPoint)listener.LocalEndpoint).Port;
+}
+
+static void Require(bool ok, string description)
+{
+    if (!ok) throw new Exception(description);
+    Console.WriteLine("PASS " + description);
+}

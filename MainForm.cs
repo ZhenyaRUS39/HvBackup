@@ -72,6 +72,7 @@ public sealed partial class MainForm : Form
         BuildUi();
         if (_preview) return;
         AppLog.Logged += OnLog;
+        _mcp.Jobs.BackupChanged += OnMcpBackup;
         TrackSchedules();
         _scheduler.Start();
         UpdateStatus();
@@ -151,6 +152,7 @@ public sealed partial class MainForm : Form
             SyncVmSelection();
             _scheduler.Recalculate();
             ApplyMcpSettings();
+            ApplyMqttSettings();
             UpdateScheduleBadges();
             UpdateStatus();
             SetStatus("Настройки обновлены извне.");
@@ -837,6 +839,7 @@ public sealed partial class MainForm : Form
         }
         catch { }
         _ = OpenWorkspaceAsync();
+        ApplyMqttSettings();
         BeginInvoke(new Action(AdjustVmColumns));
         ApplyAutoStart();
         CleanupLogs();
@@ -986,6 +989,7 @@ public sealed partial class MainForm : Form
             UpdateScheduleBadges();
             UpdateStatus();
             SetStatus($"Настройки ВМ «{vmName}» сохранены.");
+            PublishMqttStatus();
             AppLog.Info($"Настройки ВМ «{vmName}» сохранены.");
         }
         catch (Exception ex)
@@ -1038,6 +1042,7 @@ public sealed partial class MainForm : Form
             {
                 if (IsDisposed) return;
                 if (!_progressGate.IsCurrent(runId)) return;
+                if (_mqtt?.Config.Publish == true) _mqttProgress = MqttProtocol.Progress(p);
                 _progress = new
                 {
                     phase = p.Phase,
@@ -1140,7 +1145,7 @@ public sealed partial class MainForm : Form
 
     private void ShowSettings()
     {
-        using var form = new SettingsForm(_settings, _mcp);
+        using var form = new SettingsForm(_settings, _mcp, () => _mqtt?.State ?? "Отключено");
         if (form.ShowDialog(this) == DialogResult.OK)
         {
             SettingsStore.Save(_settings);
@@ -1148,6 +1153,7 @@ public sealed partial class MainForm : Form
             ApplyAutoStart();
             _ = ReadStorageAsync();
             ApplyMcpSettings();
+            ApplyMqttSettings();
             CleanupLogs();
             UpdateScheduleBadges();
             UpdateStatus();
@@ -1175,6 +1181,7 @@ public sealed partial class MainForm : Form
             // Кнопка в шапке — общий путь: восстановление из произвольной копии.
             // Кнопка у машины в списке — восстановление этой машины из её копий.
             _restoring = true;
+            PublishMqttStatus();
             using var form = new RestoreForm(_settings, vmNames, mode);
             if (form.ShowDialog(this) != DialogResult.OK || mode != RecoveryMode.Restore) return;
 
@@ -1191,6 +1198,7 @@ public sealed partial class MainForm : Form
         finally
         {
             _restoring = false;
+            PublishMqttStatus();
             _ = ReadStorageAsync();
             StartQueue();
         }
@@ -1301,6 +1309,8 @@ public sealed partial class MainForm : Form
             _clock.Dispose();
             _lifetime.Cancel();
             _cts?.Cancel();
+            _mcp.Jobs.BackupChanged -= OnMcpBackup;
+            StopMqtt();
             AppLog.Logged -= OnLog;
             _scheduler.Dispose();
             _mcp.Dispose();

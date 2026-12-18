@@ -39,6 +39,14 @@ jobs:
           Write-Host "---- код возврата: $code ----"
           exit $code
 
+      - name: MQTT на локальном брокере
+        shell: pwsh
+        run: |
+          dotnet build tests/MqttIntegration/MqttIntegration.csproj -c Release -v minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet .\tests\MqttIntegration\bin\Release\net8.0-windows\MqttIntegration.dll
+          exit $LASTEXITCODE
+
       - name: Скриншоты интерфейса
         shell: pwsh
         run: |

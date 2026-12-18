@@ -176,7 +176,15 @@ public sealed partial class MainForm
                         MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
                         _cts?.Cancel();
                     break;
-                case "dequeue": if (_queue.Remove(Field("id"))) SetStatus("Задание удалено из очереди."); break;
+                case "dequeue":
+                    var waiting = _queue.Items.FirstOrDefault(item => item.Id == Field("id"));
+                    if (waiting != null && _queue.Remove(waiting.Id))
+                    {
+                        _mqtt?.Event("removed", waiting);
+                        PublishMqttStatus();
+                        SetStatus("Задание удалено из очереди.");
+                    }
+                    break;
             }
             _dirty = true;
         }
@@ -185,6 +193,7 @@ public sealed partial class MainForm
 
     private void RefreshClock()
     {
+        if (_mqtt?.Config.Publish == true && Environment.TickCount64 >= _nextMqttStatus) PublishMqttStatus();
         var now = DateTime.Now;
         if (!_preview && _refreshed.Date != now.Date)
         {
@@ -304,6 +313,7 @@ public sealed partial class MainForm
         {
             _loading = false;
             if (!IsDisposed) { _btnRefresh.Enabled = !_busy; _dirty = true; }
+            if (!IsDisposed) PublishMqttStatus();
         }
     }
 
@@ -370,14 +380,17 @@ public sealed partial class MainForm
     {
         foreach (var vm in machines)
         {
-            if (_active?.Vm == vm && _active.Kind == kind && kind != "schedule" || !_queue.Add(vm, kind))
+            var pending = new PendingJob(vm, kind);
+            if (_active?.Vm == vm && _active.Kind == kind && kind != "schedule" || !_queue.Add(pending))
             {
                 SetStatus($"«{vm}» уже выполняется или ожидает запуска.");
                 continue;
             }
             AppLog.Info($"«{vm}» добавлена в очередь.");
+            _mqtt?.Event("queued", pending);
         }
         _dirty = true;
+        PublishMqttStatus();
         StartQueue();
     }
 
@@ -398,11 +411,16 @@ public sealed partial class MainForm
         {
             while (!IsDisposed && _queue.Items.Count > 0 && !_probing.Contains(_queue.Items[0].Vm) && _queue.Take() is { } job)
             {
-                if (job.Kind == "schedule" && !_settings.SelectedVms.Contains(job.Vm, StringComparer.OrdinalIgnoreCase))
+                if (job.Kind == "schedule" && !_settings.SelectedVms.Contains(job.Vm, StringComparer.OrdinalIgnoreCase) ||
+                    job.Kind == "mqtt" && !_settings.Mqtt.AllowStart)
+                {
+                    _mqtt?.Event("skipped", job);
                     continue;
+                }
                 _active = job;
                 _started = DateTime.Now;
                 _progress = null;
+                _mqttProgress = null;
                 _btnStop.Enabled = true;
                 _btnStop.Text = "Остановить";
                 _cts?.Dispose();
@@ -425,6 +443,8 @@ public sealed partial class MainForm
                         }
                     }
                     AppLog.Info($"{job.Label}: {job.Vm}.");
+                    _mqtt?.Event("started", job);
+                    PublishMqttStatus();
                     result = await Task.Run(() => job.Retry
                         ? DestinationStore.RetryAsync(settings, job.Vm, job.Kind, AppLog.Info, p => PostProgress(p, id), token)
                         : new BackupEngine(settings, AppLog.Info, p => PostProgress(p, id)).RunAsync(job.Vm, token), token);
@@ -449,8 +469,10 @@ public sealed partial class MainForm
                         _history.Runs.Add(new(job.Vm, _started, spent, job.Kind, result.Ok ? "ok" : "fail",
                             result.Bytes, result.Cancelled ? "Задание отменено." : result.Error));
                         _history.Save();
+                        _mqtt?.Event(MqttProtocol.Result(result), job, result);
                         _active = null;
                         await ReadStorageAsync();
+                        if (!IsDisposed) PublishMqttStatus();
                     }
                 }
             }
@@ -469,6 +491,7 @@ public sealed partial class MainForm
                 _lblPhase.Text = "Готов к работе";
                 _lblSpeed.Text = _lblEta.Text = _lblVolume.Text = "—";
                 SetStatus($"Успешно: {ok}, с ошибкой: {failed}.");
+                PublishMqttStatus();
                 if (_web == null) _ = RefreshVmsAsync();
                 else SendState();
             }

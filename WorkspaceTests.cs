@@ -81,6 +81,15 @@ internal static class WorkspaceTests
             root.Controls.Cast<Control>().SelectMany(child => Children(child).Prepend(child));
 
         Ui.Theme.Init();
+        using var options = new SettingsForm(new AppSettings());
+        options.SelectTab(4);
+        check("Вкладка MQTT и отдельное разрешение команд", Children(options)
+            .OfType<CheckBox>().Any(c => c.Text.Contains("запуск бэкапов по MQTT") && !c.Checked));
+        var mqtt = System.Text.Json.JsonSerializer.Deserialize<AppSettings>(
+            """{"Mqtt":{"Publish":true,"Host":"broker.test","Topic":"vm/hv1","AllowStart":false}}""")!;
+        var clone = new AppSettings();
+        clone.CopyFrom(mqtt);
+        check("MQTT сохраняется при обновлении настроек", System.Text.Json.JsonSerializer.Serialize(clone).Contains("broker.test"));
         var settings = new AppSettings();
         settings.SetPerVm("VM-A", new VmSettings { KeepCopies = 3 });
         settings.SetPerVm("VM-B", new VmSettings { KeepCopies = 7 });
