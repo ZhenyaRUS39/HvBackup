@@ -98,10 +98,24 @@ internal static class Program
             return MainForm.RenderWorkspacePreview(path, Has(args, "--timeline") ? 1 : Has(args, "--map") ? 2 : 0);
 
         var settings = new AppSettings();
+        if (Has(args, "--mqtt-guide"))
+        {
+            using var guide = new MqttGuideForm("hvbackup/HV-01", true, true, ["Win10-Test", "SQL-01"], "SQL-01")
+            {
+                StartPosition = FormStartPosition.Manual, Location = new Point(-4000, -4000)
+            };
+            guide.Show();
+            guide.SelectPage(Has(args, "--topics") ? 1 : Has(args, "--legend") ? 2 : Has(args, "--replies") ? 3 : 0);
+            Application.DoEvents();
+            using var bmp = new Bitmap(guide.Width, guide.Height);
+            guide.DrawToBitmap(bmp, new Rectangle(Point.Empty, guide.Size));
+            bmp.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+            return 0;
+        }
         if (args.Any(a => a.Equals("--settings", StringComparison.OrdinalIgnoreCase)))
         {
             if (Has(args, "--mqtt-tab"))
-                settings.Mqtt = new MqttSettings { Host = "broker.example.org", Topic = "hvbackup/HV-01",
+                settings.Mqtt = new MqttSettings { Enabled = !Has(args, "--mqtt-off"), Host = "broker.example.org", Topic = "hvbackup/HV-01",
                     Publish = true, AllowStart = true, Username = "hvbackup" };
             using var settingsForm = new SettingsForm(settings);
             settingsForm.StartPosition = FormStartPosition.Manual;

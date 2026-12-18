@@ -85,6 +85,60 @@ internal static class WorkspaceTests
         options.SelectTab(4);
         check("Вкладка MQTT и отдельное разрешение команд", Children(options)
             .OfType<CheckBox>().Any(c => c.Text.Contains("запуск бэкапов по MQTT") && !c.Checked));
+        check("В настройках MQTT доступна легенда команд", Children(options)
+            .OfType<Ui.RoundedButton>().Any(b => b.Text == "Команды и легенда"));
+        check("Общий выключатель MQTT по умолчанию снят и проверка связи недоступна",
+            Children(options).OfType<CheckBox>().Any(c => c.Text == "Включить MQTT" && !c.Checked) &&
+            Children(options).OfType<Ui.RoundedButton>().Any(b => b.Text == "Проверить связь" && !b.Enabled));
+        var savedMqtt = new AppSettings { Mqtt = new MqttSettings
+        {
+            Host = "broker.test", Publish = true, AllowStart = true, Topic = "test/hv",
+            Username = "user", PasswordProtected = Dpapi.Protect("test-password")
+        } };
+        using (var edit = new SettingsForm(savedMqtt))
+        {
+            edit.SelectTab(4);
+            var master = Children(edit).OfType<CheckBox>().SingleOrDefault(c => c.Text == "Включить MQTT");
+            var commands = Children(edit).OfType<CheckBox>().Single(c => c.Text.Contains("запуск бэкапов по MQTT"));
+            if (master != null) master.Checked = false;
+            check("При отключении MQTT команды заблокированы и выбор сохранён", !commands.Enabled && commands.Checked);
+            edit.AcceptButton!.PerformClick();
+            check("Сохранение выключает MQTT без потери адреса, пароля и режимов",
+                savedMqtt.Mqtt is { Enabled: false, Host: "broker.test", Publish: true, AllowStart: true, Topic: "test/hv" }
+                && Dpapi.Unprotect(savedMqtt.Mqtt.PasswordProtected) == "test-password");
+        }
+        using (var edit = new SettingsForm(savedMqtt))
+        {
+            edit.SelectTab(4);
+            var master = Children(edit).OfType<CheckBox>().SingleOrDefault(c => c.Text == "Включить MQTT");
+            if (master != null) master.Checked = true;
+            edit.AcceptButton!.PerformClick();
+            check("После включения MQTT прежние режимы снова доступны",
+                master != null && savedMqtt.Mqtt is { Enabled: true, Publish: true, AllowStart: true });
+        }
+        using (var guide = new MqttGuideForm("дом/копии", true, true, ["VM-A", "База"], "База"))
+        {
+            var controls = Children(guide).ToList();
+            var payload = controls.OfType<TextBox>().Single(t => t.AccessibleName == "Payload");
+            var first = payload.Text;
+            check("В MQTT выбрана ВМ из диспетчера и указан пользовательский топик",
+                first.Contains("База") && controls.OfType<TextBox>().Any(t => t.Text == "дом/копии/command/start"));
+            controls.OfType<Ui.RoundedButton>().Single(b => b.Text == "Новый запрос").PerformClick();
+            check("Новый запрос MQTT меняет идентификатор для выбранной ВМ",
+                payload.Text != first && payload.Text.Contains("База"));
+            controls.OfType<ComboBox>().Single().SelectedItem = "VM-A";
+            check("Команда MQTT обновляется при выборе другой ВМ", payload.Text.Contains("VM-A") && !payload.Text.Contains("База"));
+            check("Легенда MQTT показывает все топики для текущего хоста",
+                new[] { "ack", "events", "status", "availability", "command/start" }
+                    .All(path => controls.OfType<TextBox>().Any(t => t.Text == "дом/копии/" + path)));
+        }
+        using (var empty = new MqttGuideForm("test", false, false, [], null))
+            check("Нет фиктивной команды MQTT при пустом списке ВМ",
+                Children(empty).OfType<TextBox>().Single(t => t.AccessibleName == "Payload").TextLength == 0 &&
+                !Children(empty).OfType<Ui.RoundedButton>().Single(b => b.Text == "Копировать JSON").Enabled);
+        using (var invalid = new MqttGuideForm("bad/+", true, true, ["VM-A"], "VM-A"))
+            check("При ошибке в топике MQTT справка не предлагает копировать команду",
+                Children(invalid).OfType<TextBox>().All(t => t.TextLength == 0));
         var mqtt = System.Text.Json.JsonSerializer.Deserialize<AppSettings>(
             """{"Mqtt":{"Publish":true,"Host":"broker.test","Topic":"vm/hv1","AllowStart":false}}""")!;
         var clone = new AppSettings();

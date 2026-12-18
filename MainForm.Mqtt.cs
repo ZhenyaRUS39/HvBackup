@@ -36,7 +36,7 @@ public sealed partial class MainForm
     // Метод вызывается в UI-потоке, как и обычная кнопка создания копии.
     private MqttAck StartFromMqtt(MqttStart request)
     {
-        if (_preview || _lifetime.IsCancellationRequested || !_settings.Mqtt.AllowStart ||
+        if (_preview || _lifetime.IsCancellationRequested || !_settings.Mqtt.CanStart ||
             _mqtt?.Config != _settings.Mqtt || _error.Length != 0 || _loading && _machines.Count == 0)
             return request.Reject("unavailable");
         if (_mcp.Jobs.All.Any(j => j.Status == "running" &&

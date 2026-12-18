@@ -26,6 +26,7 @@ internal sealed class MqttLink : IAsyncDisposable
 
     public MqttLink(MqttSettings config, Action<Action> post, Func<MqttStart, MqttAck> submit, Task? previous = null)
     {
+        if (!config.Enabled) throw new InvalidOperationException("MQTT выключен.");
         Config = config;
         _post = post;
         _submit = submit;
@@ -76,9 +77,9 @@ internal sealed class MqttLink : IAsyncDisposable
         var result = await client.ConnectAsync(Options(config, probe), ct);
         if (result.ResultCode != MqttClientConnectResultCode.Success)
             throw new IOException("Брокер отклонил подключение.");
-        if (!config.AllowStart) return;
+        if (!config.CanStart) return;
         var subscribe = new MqttClientSubscribeOptionsBuilder()
-            .WithTopicFilter(config.Topic + "/command/start", Qos).Build();
+            .WithTopicFilter(MqttProtocol.StartTopic(config.Topic), Qos).Build();
         var reply = await client.SubscribeAsync(subscribe, ct);
         if (reply.Items.Count != 1 || (int)reply.Items.First().ResultCode >= 128)
             throw new UnauthorizedAccessException("Брокер запретил подписку на команды.");
@@ -106,7 +107,7 @@ internal sealed class MqttLink : IAsyncDisposable
                 if (!token.IsCancellationRequested) session.Cancel();
                 return Task.CompletedTask;
             };
-            if (Config.AllowStart)
+            if (Config.CanStart)
                 client.ApplicationMessageReceivedAsync += e => ReceiveAsync(e.ApplicationMessage, token);
             try
             {
@@ -181,7 +182,7 @@ internal sealed class MqttLink : IAsyncDisposable
 
     private async Task ReceiveAsync(MqttApplicationMessage message, CancellationToken ct)
     {
-        if (!Config.AllowStart || message.Topic != Config.Topic + "/command/start" || message.Retain ||
+        if (!Config.CanStart || message.Topic != MqttProtocol.StartTopic(Config.Topic) || message.Retain ||
             ct.IsCancellationRequested) return;
         var command = MqttStart.Parse(message.Payload);
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
