@@ -4,7 +4,7 @@ using HvBackup.Ui;
 
 namespace HvBackup;
 
-public sealed class SettingsForm : Form
+public sealed partial class SettingsForm : Form
 {
     private readonly AppSettings _settings;
 
@@ -39,10 +39,11 @@ public sealed class SettingsForm : Form
     private readonly McpHost? _mcp;
     private ModernTabHost? _tabs;
 
-    public SettingsForm(AppSettings settings, McpHost? mcp = null)
+    public SettingsForm(AppSettings settings, McpHost? mcp = null, Func<string>? mqttState = null)
     {
         _settings = settings;
         _mcp = mcp;
+        _mqttState = mqttState;
         BuildUi();
         LoadValues();
     }
@@ -68,6 +69,7 @@ public sealed class SettingsForm : Form
         tabs.AddPage("Сетевая папка", BuildNetworkTab());
         tabs.AddPage("FTP / FTPS", BuildFtpTab());
         tabs.AddPage("MCP-сервер", BuildMcpTab());
+        tabs.AddPage("MQTT", BuildMqttTab());
 
         var buttons = new FlowLayoutPanel
         {
@@ -530,6 +532,7 @@ public sealed class SettingsForm : Form
 
     private void LoadValues()
     {
+        LoadMqtt(_settings.Mqtt);
         _numLogDays.Value = Math.Clamp(_settings.LogRetentionDays, 0, 3650);
         _notify.Checked = _settings.NotifyProblems;
         _webhook.Text = Dpapi.Unprotect(_settings.AlertUrlProtected);
@@ -560,6 +563,8 @@ public sealed class SettingsForm : Form
             MessageBox.Show(this, "Укажите адрес HTTPS без имени пользователя и пароля или очистите поле.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
+        if (ReadMqtt(false) is not { } mqtt) return;
+        _settings.Mqtt = mqtt;
         _settings.NotifyProblems = _notify.Checked;
         _settings.AlertUrlProtected = Dpapi.Protect(url);
         _settings.LogRetentionDays = (int)_numLogDays.Value;
@@ -584,6 +589,7 @@ public sealed class SettingsForm : Form
 
     private void ResetToDefaults()
     {
+        LoadMqtt(new MqttSettings());
         _notify.Checked = true;
         _webhook.Text = "";
         _numLogDays.Value = 30;

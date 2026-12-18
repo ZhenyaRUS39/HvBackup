@@ -100,12 +100,16 @@ internal static class Program
         var settings = new AppSettings();
         if (args.Any(a => a.Equals("--settings", StringComparison.OrdinalIgnoreCase)))
         {
+            if (Has(args, "--mqtt-tab"))
+                settings.Mqtt = new MqttSettings { Host = "broker.example.org", Topic = "hvbackup/HV-01",
+                    Publish = true, AllowStart = true, Username = "hvbackup" };
             using var settingsForm = new SettingsForm(settings);
             settingsForm.StartPosition = FormStartPosition.Manual;
             settingsForm.Location = new Point(-4000, -4000);
             settingsForm.Show();
             if (args.Any(a => a.Equals("--mcp-tab", StringComparison.OrdinalIgnoreCase)))
                 settingsForm.SelectTab(3);
+            if (Has(args, "--mqtt-tab")) settingsForm.SelectTab(4);
             Application.DoEvents();
             System.Threading.Thread.Sleep(300);
             Application.DoEvents();

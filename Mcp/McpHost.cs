@@ -13,6 +13,7 @@ public sealed class McpHost : IDisposable
 {
     private readonly AppSettings _settings;
     private readonly ToolContext _context;
+    internal JobRunner Jobs => _context.Jobs;
     private HttpApiServer? _server;
 
     public McpHost(AppSettings settings)

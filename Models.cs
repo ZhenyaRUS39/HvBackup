@@ -123,6 +123,8 @@ public sealed class AppSettings : ScheduleSettings
     /// <summary>Порт встроенного MCP-сервера.</summary>
     public int McpPort { get; set; } = 8787;
 
+    public MqttSettings Mqtt { get; set; } = new();
+
     // ─────────────────────────── Сетевая папка (UNC) ───────────────────────────
 
     public bool NetworkEnabled { get; set; }
@@ -197,6 +199,7 @@ public sealed class AppSettings : ScheduleSettings
 
         McpEnabled = other.McpEnabled;
         McpPort = other.McpPort;
+        Mqtt = other.Mqtt;
 
         NetworkEnabled = other.NetworkEnabled;
         NetworkPath = other.NetworkPath;

@@ -17,6 +17,7 @@ public static class SelfTest
         _passed = 0;
 
         WorkspaceTests.Run((name, ok) => Check(name, ok));
+        MqttTests.Run((name, ok) => Check(name, ok));
         TestThrottledCopy();
         TestUnlimitedCopy();
         TestRotation();
