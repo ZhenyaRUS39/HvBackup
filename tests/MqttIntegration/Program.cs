@@ -5,6 +5,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Text.Json;
 using HvBackup;
 using MQTTnet;
 using MQTTnet.Formatter;
@@ -34,8 +35,10 @@ var serverOptions = new MqttServerOptionsBuilder().WithDefaultEndpoint()
     .WithEncryptedEndpointBoundIPV6Address(IPAddress.IPv6Loopback)
     .WithEncryptedEndpointPort(tlsPort).WithEncryptionCertificate(cert).Build();
 using var broker = new MqttServerFactory().CreateMqttServer(serverOptions);
+var connectionAttempts = 0;
 broker.ValidatingConnectionAsync += e =>
 {
+    Interlocked.Increment(ref connectionAttempts);
     if (e.UserName != "backup" || e.Password != "test-password")
         e.ReasonCode = MqttConnectReasonCode.BadUserNameOrPassword;
     return Task.CompletedTask;
@@ -60,8 +63,19 @@ Require(invalidTls, "untrusted TLS certificate rejected");
 using var sender = new MqttClientFactory().CreateMqttClient();
 var publisher = new MqttClientOptionsBuilder().WithTcpServer(config.Host, port).WithClientId("sender")
     .WithProtocolVersion(MqttProtocolVersion.V311).WithCredentials("backup","test-password").Build();
+var replies = new ConcurrentQueue<(string Topic, JsonElement Body)>();
+sender.ApplicationMessageReceivedAsync += e =>
+{
+    var message = e.ApplicationMessage;
+    replies.Enqueue((message.Topic, JsonSerializer.Deserialize<JsonElement>(message.Payload.ToArray())));
+    return Task.CompletedTask;
+};
 await sender.ConnectAsync(publisher, ct);
-const string command = """{"vm":"Файлы","requestId":"start-42"}""";
+await sender.SubscribeAsync(new MqttClientSubscribeOptionsBuilder()
+    .WithTopicFilter(config.Topic + "/ack", MqttQualityOfServiceLevel.AtLeastOnce)
+    .WithTopicFilter(config.Topic + "/events", MqttQualityOfServiceLevel.AtLeastOnce).Build(), ct);
+var command = MqttStart.CreatePayload("Файлы");
+var requestId = MqttStart.Parse(new ReadOnlySequence<byte>(Encoding.UTF8.GetBytes(command)))!.RequestId;
 await Send(command, true);
 var queue = new BackupQueue();
 var accepted = 0;
@@ -82,17 +96,22 @@ try
     await Send("""{"vm":"Файлы","path":"D:/other"}""");
     await Until(() => Seen("ack", "invalid_payload"));
     await Send(command);
-    await Until(() => Seen("ack", @"""accepted"":true"));
+    await Until(() => replies.Any(r => r.Topic == config.Topic + "/ack" && r.Body.GetProperty("accepted").GetBoolean()));
+    var confirmation = replies.Single(r => r.Topic == config.Topic + "/ack" && r.Body.GetProperty("accepted").GetBoolean()).Body;
     await Send("""{"vm":"Файлы","requestId":"other-request"}""");
     await Until(() => Seen("ack", "busy"));
-    await Send("""{"vm":"Other","requestId":"start-42"}""");
+    await Send(MqttProtocol.Json(new MqttStart("Other", requestId)));
     await Until(() => Seen("ack", "request_id_conflict"));
     var job = queue.Take() ?? throw new Exception("job missing");
-    Require(job.Kind == "mqtt" && job.Vm == "Файлы" && job.RequestId == "start-42" &&
-        Seen("ack", job.Id), "MQTT goes through the queue and returns the job id");
+    Require(job.Kind == "mqtt" && job.Vm == "Файлы" && job.RequestId == requestId &&
+        confirmation.GetProperty("jobId").GetString() == job.Id &&
+        confirmation.GetProperty("requestId").GetString() == requestId, "guide JSON goes through the queue and returns the job id");
     link.Event("started", job);
     link.Event("succeeded", job, new BackupResult { Ok = true, Bytes = 123 });
-    await Until(() => Seen("events", "started") && Seen("events", "succeeded"));
+    await Until(() => replies.Any(r => r.Topic == config.Topic + "/events" &&
+        r.Body.GetProperty("event").GetString() == "succeeded" &&
+        r.Body.GetProperty("jobId").GetString() == confirmation.GetProperty("jobId").GetString()));
+    Require(Seen("events", "started"), "subscriber matches completion to ack by jobId");
     var retained = await broker.GetRetainedMessagesAsync();
     Require(retained.Any(x => x.Topic == config.Topic + "/status") && retained.Any(x => x.Topic == config.Topic + "/availability") &&
         !retained.Any(x => x.Topic == config.Topic + "/events" || x.Topic == config.Topic + "/ack"), "retained status, transient events and replies");
@@ -109,6 +128,19 @@ try
 finally { await link.DisposeAsync(); }
 var offline = await broker.GetRetainedMessageAsync(config.Topic + "/availability");
 Require(offline != null && Encoding.UTF8.GetString(offline.Payload.ToArray()) == "offline", "offline after shutdown");
+var disabled = config with { Enabled = false };
+var before = Volatile.Read(ref connectionAttempts);
+var blocked = false;
+try { await MqttLink.ProbeAsync(disabled, ct); }
+catch (ArgumentException) { blocked = true; }
+Require(blocked && !disabled.CanStart, "master switch blocks probes and remote starts with both modes selected");
+var prevented = false;
+try { await using var unexpected = new MqttLink(disabled, action => action(), Submit); }
+catch (InvalidOperationException) { prevented = true; }
+await Send("""{"vm":"Файлы","requestId":"disabled-request"}""");
+await Task.Delay(250, ct);
+Require(prevented && Volatile.Read(ref connectionAttempts) == before && accepted == 1 &&
+    !Seen("ack", "disabled-request"), "disabled MQTT makes no broker connections and accepts no commands");
 var readOnly = new MqttLink(config with { AllowStart = false }, a => a(), Submit);
 try
 {

@@ -148,6 +148,8 @@ public static class SettingsStore
 
         s.FtpPort = Math.Clamp(s.FtpPort, 1, 65535);
         s.Mqtt ??= new();
+        // Сохраняем вычисленный флаг старой версии, чтобы неизменённые настройки не пересоздали соединение.
+        s.Mqtt = s.Mqtt with { Enabled = s.Mqtt.Enabled };
         s.FtpTlsMode = Math.Clamp(s.FtpTlsMode, 0, 2);
         s.McpPort = Math.Clamp(s.McpPort, 1024, 65535);
         if (s.FtpEnabled && string.IsNullOrWhiteSpace(s.FtpHost)) s.FtpEnabled = false;

@@ -11,7 +11,18 @@ internal static class MqttTests
         static MqttStart? Read(string json) => MqttStart.Parse(new ReadOnlySequence<byte>(Encoding.UTF8.GetBytes(json)));
         var defaults = SettingsStore.Normalize(JsonSerializer.Deserialize<AppSettings>("{}")!).Mqtt;
         check("MQTT выключен для прежних установок, выбран TLS", !defaults.Enabled && defaults.Tls && defaults.Port == 8883);
-        var valid = defaults with { Host = "broker.example.org", Publish = true, Topic = "hvbackup/test" };
+        var legacy = JsonSerializer.Deserialize<MqttSettings>(
+            """{"Host":"broker.test","Publish":true,"AllowStart":true}""")!;
+        check("Прежние активные подключения MQTT остаются включёнными", legacy.Enabled);
+        var disabled = JsonSerializer.Deserialize<MqttSettings>(
+            """{"Enabled":false,"Host":"broker.test","Publish":true,"AllowStart":true}""")!;
+        check("Общий выключатель MQTT имеет приоритет над обеими функциями", !disabled.Enabled);
+        check("После перезапуска MQTT остаётся выключенным с сохранёнными параметрами",
+            JsonSerializer.Deserialize<MqttSettings>(JsonSerializer.Serialize(disabled)) is
+                { Enabled: false, Host: "broker.test", Publish: true, AllowStart: true });
+        check("Миграция флага MQTT сохраняет равенство конфигурации при повторном сохранении",
+            SettingsStore.Normalize(new AppSettings { Mqtt = legacy }).Mqtt == legacy with { Enabled = true });
+        var valid = defaults with { Enabled = true, Host = "broker.example.org", Publish = true, Topic = "hvbackup/test" };
         check("MQTT не подписывается на команды без разрешения", valid.Validate() == null && !valid.AllowStart);
         check("MQTT проверяет адрес, порт и топик", (valid with { Host = "mqtt://host" }).Validate() != null &&
             (valid with { Port = 0 }).Validate() != null &&
@@ -21,6 +32,17 @@ internal static class MqttTests
         check("Пароль MQTT защищён в JSON", !saved.Contains("test-mqtt-secret") &&
             Dpapi.Unprotect(JsonSerializer.Deserialize<MqttSettings>(saved)!.PasswordProtected) == "test-mqtt-secret");
         check("MQTT понимает имя ВМ в UTF-8 без requestId", Read("""{"vm":"Сервер 1"}""") is { Vm: "Сервер 1", RequestId: null });
+        var vm = "Сервер \"База\" \\ 1";
+        var payload = MqttStart.CreatePayload(vm);
+        var parsed = Read(payload);
+        check("Команда из справки MQTT читается приёмником с точным именем ВМ", parsed?.Vm == vm &&
+            parsed.RequestId is { Length: > 0 } && payload.Contains("Сервер"));
+        check("Новый запуск из справки получает свой requestId",
+            Read(MqttStart.CreatePayload(vm))?.RequestId != parsed?.RequestId);
+        check("Справка MQTT не выдаёт команду с недопустимым именем",
+            MqttStart.CreatePayload("") == "" && MqttStart.CreatePayload(new string('x', 257)) == "");
+        check("Топик в справке совпадает с подпиской при пользовательском префиксе",
+            MqttProtocol.StartTopic("дом/сервер") == "дом/сервер/command/start");
         check("MQTT отклоняет пустые, неоднозначные и посторонние команды", new[]
         {
             "", "{", "[]", "null", "{}", """{"vm":false}""", """{"vm":""}""",

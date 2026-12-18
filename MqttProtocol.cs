@@ -9,6 +9,9 @@ namespace HvBackup;
 /// <summary>Общие для хоста параметры MQTT. Правила копирования остаются у ВМ.</summary>
 public sealed record MqttSettings
 {
+    // В 1.24.0 флага не было. Для таких настроек сохраняем прежний выбор режимов.
+    private readonly bool? _enabled;
+    public bool Enabled { get => _enabled ?? (Publish || AllowStart); init => _enabled = value; }
     public bool Publish { get; init; }
     public bool AllowStart { get; init; }
     public string Host { get; init; } = "";
@@ -17,27 +20,45 @@ public sealed record MqttSettings
     public string Username { get; init; } = "";
     public string PasswordProtected { get; init; } = "";
     public string Topic { get; init; } = "hvbackup/" + Environment.MachineName;
-    internal bool Enabled => Publish || AllowStart;
+    internal bool CanStart => Enabled && AllowStart;
     internal string ClientId => "hvb" + Convert.ToHexString(SHA256.HashData(
         Encoding.UTF8.GetBytes(Environment.MachineName + "/" + Topic)))[..20];
 
     internal string? Validate()
     {
+        if (!Enabled) return "MQTT выключен.";
+        if (!Publish && !AllowStart) return "Выберите публикацию, приём команд или выключите MQTT.";
         if (string.IsNullOrWhiteSpace(Host) || Uri.CheckHostName(Host) == UriHostNameType.Unknown)
             return "Укажите имя или IP-адрес брокера без протокола и порта.";
         if (Port is < 1 or > 65535) return "Укажите порт от 1 до 65535.";
-        if (string.IsNullOrWhiteSpace(Topic) || Encoding.UTF8.GetByteCount(Topic) > 256 ||
-            Topic.Any(c => c is '#' or '+' || char.IsControl(c)) || Topic.Split('/').Any(string.IsNullOrWhiteSpace))
-            return "Укажите базовый топик без +, # и пустых частей. Например, hvbackup/HV-01.";
+        if (TopicError(Topic) is { } topicError) return topicError;
         if (!string.IsNullOrEmpty(PasswordProtected) && string.IsNullOrWhiteSpace(Username))
             return "Укажите имя пользователя MQTT для этого пароля.";
         return null;
     }
+
+    internal static string? TopicError(string topic) =>
+        string.IsNullOrWhiteSpace(topic) || Encoding.UTF8.GetByteCount(topic) > 256 ||
+        topic.Any(c => c is '#' or '+' || char.IsControl(c)) || topic.Split('/').Any(string.IsNullOrWhiteSpace)
+            ? "Укажите базовый топик без +, # и пустых частей. Например, hvbackup/HV-01." : null;
 }
 
 internal sealed record MqttStart(string Vm, string? RequestId)
 {
     internal MqttAck Reject(string reason) => new(RequestId, Vm, null, reason);
+
+    // Показываем кириллицу без \\uXXXX. Проверяем готовое сообщение тем же парсером, что и при получении.
+    private static readonly JsonSerializerOptions CommandOptions = new(JsonSerializerDefaults.Web)
+    {
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.Create(System.Text.Unicode.UnicodeRanges.All)
+    };
+
+    internal static string CreatePayload(string vm)
+    {
+        var start = new MqttStart(vm, Guid.NewGuid().ToString("N"));
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(start, CommandOptions);
+        return Parse(new ReadOnlySequence<byte>(bytes)) == start ? Encoding.UTF8.GetString(bytes) : "";
+    }
 
     // Команда может выбрать только существующую ВМ. Путь, сценарий и параметры правила не принимаются.
     internal static MqttStart? Parse(ReadOnlySequence<byte> payload)
@@ -74,6 +95,7 @@ internal static class MqttProtocol
         { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
 
     internal static string Json(object value) => JsonSerializer.Serialize(value, Options);
+    internal static string StartTopic(string topic) => topic + "/command/start";
     // В тексте этапа после двоеточия может быть имя файла виртуального диска.
     internal static object Progress(BackupProgress p) => new
     {

@@ -1145,7 +1145,9 @@ public sealed partial class MainForm : Form
 
     private void ShowSettings()
     {
-        using var form = new SettingsForm(_settings, _mcp, () => _mqtt?.State ?? "Отключено");
+        var selected = _ready ? _selected : _lvVms.SelectedItems.Cast<ListViewItem>().FirstOrDefault()?.Tag as string;
+        using var form = new SettingsForm(_settings, _mcp, () => _mqtt?.State ?? "Отключено",
+            () => _error.Length == 0 ? _machines.Select(m => m.Name).ToArray() : [], selected);
         if (form.ShowDialog(this) == DialogResult.OK)
         {
             SettingsStore.Save(_settings);

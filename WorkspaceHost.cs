@@ -412,7 +412,7 @@ public sealed partial class MainForm
             while (!IsDisposed && _queue.Items.Count > 0 && !_probing.Contains(_queue.Items[0].Vm) && _queue.Take() is { } job)
             {
                 if (job.Kind == "schedule" && !_settings.SelectedVms.Contains(job.Vm, StringComparer.OrdinalIgnoreCase) ||
-                    job.Kind == "mqtt" && !_settings.Mqtt.AllowStart)
+                    job.Kind == "mqtt" && !_settings.Mqtt.CanStart)
                 {
                     _mqtt?.Event("skipped", job);
                     continue;

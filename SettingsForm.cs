@@ -39,11 +39,14 @@ public sealed partial class SettingsForm : Form
     private readonly McpHost? _mcp;
     private ModernTabHost? _tabs;
 
-    public SettingsForm(AppSettings settings, McpHost? mcp = null, Func<string>? mqttState = null)
+    public SettingsForm(AppSettings settings, McpHost? mcp = null, Func<string>? mqttState = null,
+        Func<IReadOnlyList<string>>? vmNames = null, string? selectedVm = null)
     {
         _settings = settings;
         _mcp = mcp;
         _mqttState = mqttState;
+        _vmNames = vmNames;
+        _selectedVm = selectedVm;
         BuildUi();
         LoadValues();
     }
