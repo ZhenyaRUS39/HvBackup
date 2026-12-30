@@ -70,6 +70,14 @@ internal static class WorkspaceTests
         eff.ExportTempRoot = @"E:\Temp";
         check("Место на разных дисках вычисляется независимо", !WorkspacePlan.Space(eff, 100, _ => 180).Low);
         check("Неизвестная ёмкость не приравнивается к нулю", !WorkspacePlan.Space(eff, 100, _ => null).Low);
+        eff.NetworkEnabled = true;
+        eff.NetworkPath = @"\\nas\backups\team";
+        var net = WorkspacePlan.Space(eff, 100, path => path == eff.NetworkPath ? 90 : 500);
+        check("Место на сетевой папке независимо от локального", net.Low && net.NasBytes == 90 && net.FreeBytes == 500);
+        check("Нет доступа к NAS — нет подстановки локального диска",
+            WorkspacePlan.Space(eff, 100, path => path == eff.NetworkPath ? null : 500).NasBytes == null);
+        check("До первой копии место тоже известно", WorkspacePlan.Space(eff, 0, _ => 300).NasBytes == 300);
+        eff.NetworkEnabled = false;
         check("Уведомления принимают только HTTPS без реквизитов в адресе",
             !WorkspaceAlerts.Valid("http://example.org") && WorkspaceAlerts.Valid("https://example.org/hook") &&
             !WorkspaceAlerts.Valid("https://user:pass@example.org"));

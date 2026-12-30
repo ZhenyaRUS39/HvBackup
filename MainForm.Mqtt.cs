@@ -100,7 +100,12 @@ public sealed partial class MainForm
                         lowSpace = storage?.Low, freeBytes = _settings.Mqtt.HomeAssistant ? storage?.FreeBytes : null,
                         destinations = storage?.Destinations.Where(d => d.Enabled).Select(d => new
                         {
-                            d.Kind, d.Count, lastUtc = d.Last?.ToUniversalTime(), failed = !string.IsNullOrEmpty(d.Error)
+                            d.Kind, d.Count,
+                            freeBytes = !_settings.Mqtt.HomeAssistant ? null : d.Kind switch
+                            {
+                                "disk" => storage?.FreeBytes, "nas" => storage?.NasBytes, _ => null
+                            },
+                            lastUtc = d.Last?.ToUniversalTime(), failed = !string.IsNullOrEmpty(d.Error)
                         })
                     };
                 })

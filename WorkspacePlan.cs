@@ -192,9 +192,32 @@ internal static class WorkspacePlan
         }
     }
 
-    internal static (bool Low, string Text, long? FreeBytes) Space(AppSettings s, long bytes, Func<string,long?>? available = null)
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern bool GetDiskFreeSpaceEx(string directory, out long available, out long total, out long free);
+
+    [System.Runtime.InteropServices.DllImport("advapi32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern bool LogonUser(string user, string? domain, string password, int type, int provider,
+        out Microsoft.Win32.SafeHandles.SafeAccessTokenHandle token);
+
+    private static long? Available(string path) =>
+        GetDiskFreeSpaceEx(path.TrimEnd('\\', '/') + "\\",
+            out var bytes, out _, out _) && bytes >= 0 ? bytes : null;
+
+    private static long? NetworkAvailable(AppSettings s)
     {
-        if (bytes <= 0) return (false, "Размер будущей копии пока неизвестен", null);
+        if (NetworkShare.UncRoot(s.NetworkPath).Length == 0) return null;
+        if (string.IsNullOrEmpty(s.NetworkUser)) return Available(s.NetworkPath);
+        // NEW_CREDENTIALS / WINNT50: isolated outbound identity; never disconnect a running copy.
+        var parts = s.NetworkUser.Split('\\', 2);
+        if (!LogonUser(parts[^1], parts.Length == 2 ? parts[0] : null, s.NetworkPassword, 9, 3, out var token))
+            return null;
+        using (token)
+            return System.Security.Principal.WindowsIdentity.RunImpersonated(token, () => Available(s.NetworkPath));
+    }
+
+    internal static (bool Low, string Text, long? FreeBytes, long? NasBytes) Space(AppSettings s, long bytes, Func<string,long?>? available = null)
+    {
+        bytes = Math.Max(0, bytes);
         var drives = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         void Add(string path)
         {
@@ -210,15 +233,26 @@ internal static class WorkspacePlan
         foreach (var (root, need) in drives)
         {
             long? free;
-            try { free = available != null ? available(root) : new DriveInfo(root).AvailableFreeSpace; }
+            try { free = available != null ? available(root) : Available(root); }
             catch { free = null; }
             if (string.Equals(root, Path.GetPathRoot(s.BackupRoot), StringComparison.OrdinalIgnoreCase)) backupFree = free;
             var reserve = (long)Math.Ceiling(need * 0.10);
             if (free < need + reserve) low = true;
             var left = free.HasValue ? "свободно " + ThrottledCopier.FormatBytes(free.Value) : "свободное место неизвестно";
+            if (bytes == 0) { lines.Add($"{root.TrimEnd('\\')} {left}, размер копии неизвестен"); continue; }
             lines.Add($"{root.TrimEnd('\\')} {left}, нужно ≈ {ThrottledCopier.FormatBytes(need)} + 10% запаса");
         }
-        return (low, (low ? "Возможно, не хватит места. " : "") + string.Join(" · ", lines), backupFree);
+        long? nas = null;
+        if (s.NetworkEnabled)
+        {
+            try { nas = available != null ? available(s.NetworkPath) : NetworkAvailable(s); }
+            catch { nas = null; }
+            var shortfall = nas < bytes * 1.1m;
+            low |= shortfall;
+            lines.Add("Сетевая папка: " + (nas.HasValue ? "свободно " + ThrottledCopier.FormatBytes(nas.Value)
+                : "нет данных") + (shortfall ? " (мало места с учётом запаса 10%)" : ""));
+        }
+        return (low, (low ? "Возможно, не хватит места. " : "") + string.Join(" · ", lines), backupFree, nas);
     }
 }
 internal sealed class WorkspaceAlerts
