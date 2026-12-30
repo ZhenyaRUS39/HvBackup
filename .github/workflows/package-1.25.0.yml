@@ -1,0 +1,77 @@
+name: Release HvBackup v1.25.0
+on:
+  push:
+    branches: [codex/package-v1.25.0]
+    paths: [.github/workflows/package-1.25.0.yml]
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: hvbackup-release-v1.25.0
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.repository == 'ZhenyaRUS39/HvBackup'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_REPO: ZhenyaRUS39/HvBackup
+      TARGET_SHA: 0f3f10db3233c93ffe06df5ac1e0b742831d33ca
+    steps:
+      - name: Проверить исходники и скачать проверенную сборку Windows x64
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for commit in "$TARGET_SHA" e6f3ea43b710f23c56ab9ade4fddc9dc1c8f918d; do
+            tree=$(gh api "repos/$GH_REPO/git/commits/$commit" --jq .tree.sha)
+            [[ "$tree" == '9d3c7f2bf46f7e21f1922c86c606fcc453257b97' ]]
+          done
+          [[ "$(gh api "repos/$GH_REPO/actions/runs/52700141069" --jq .conclusion)" == success ]]
+          [[ "$(gh api "repos/$GH_REPO/actions/runs/52700141069" --jq .head_sha)" == "$TARGET_SHA" ]]
+          gh api "repos/$GH_REPO/actions/artifacts/18219304756/zip" > build.zip
+          echo 'eb41394c0729bc509ddb3ed898a511ffbbb21ad708ab6bc52fa1b019db9aafb0  build.zip' | sha256sum --check --strict
+      - name: Проверить EXE и HTML и подготовить файлы релиза
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from hashlib import sha256
+          from pathlib import Path
+          from zipfile import ZipFile
+          with ZipFile('build.zip') as archive:
+              exe = archive.read('HvBackup.exe')
+              demo = archive.read('HvBackup.html').replace(b'\r\n', b'\n')
+          if exe[:2] != b'MZ' or len(exe) < 1000000 or '1.25.0'.encode('utf-16le') not in exe:
+              raise ValueError('Incorrect Windows binary or version')
+          if sha256(demo).hexdigest() != '46f215cd9400738b0d26c8e0d9180b758ab93446753997aec1e40730112b6469':
+              raise ValueError('HTML does not match the reviewed version')
+          Path('HvBackup-1.25.0.exe').write_bytes(exe)
+          Path('HvBackup-1.25.0.html').write_bytes(demo)
+          PY
+          sha256sum HvBackup-1.25.0.exe HvBackup-1.25.0.html
+      - name: Опубликовать стабильный релиз и проверить тег
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          **[Скачать HvBackup-1.25.0.exe для Windows x64](https://github.com/ZhenyaRUS39/HvBackup/releases/download/v1.25.0/HvBackup-1.25.0.exe)** · [Скачать HTML-демо](https://github.com/ZhenyaRUS39/HvBackup/releases/download/v1.25.0/HvBackup-1.25.0.html)
+
+          ### Home Assistant
+
+          Установите [интеграцию HvBackup 1.0.0 через HACS](https://github.com/ZhenyaRUS39/ha-hvbackup/blob/v1.0.0/README.ru.md). В настройках MQTT включите отправку статусов и флажок «Интеграция с Home Assistant». Подтвердите обнаруженный сервер в Home Assistant. Управление копированием разрешается отдельно с обеих сторон.
+
+          Для каждой ВМ доступны свободное место на диске копий и в сетевой папке SMB, запуск сейчас или однократно в выбранное время. Если сервер не сообщает доступный объём, в карточке появится «Нет данных». Пути и учётные данные хранилищ в MQTT не передаются.
+
+          [Проверки Windows и MQTT](https://github.com/ZhenyaRUS39/HvBackup/actions/runs/52700141069). Данные сетевой папки проверены на тестовых значениях.
+
+          ### Перед запуском
+
+          Нужны Windows x64 с Hyper-V, права администратора и .NET 8 Desktop Runtime. Для трёх представлений нужен Microsoft Edge WebView2 Runtime. Если он недоступен, откроется классическое окно. HTML-демо работает в браузере с вымышленными данными.
+          NOTES
+          existing=$(gh api "repos/$GH_REPO/git/matching-refs/tags/v1.25.0" --jq '.[] | select(.ref == "refs/tags/v1.25.0") | .object.sha')
+          [[ -z "$existing" ]]
+          gh release create v1.25.0 HvBackup-1.25.0.exe HvBackup-1.25.0.html --repo "$GH_REPO" --target "$TARGET_SHA" --title "ГиперВ Резерв 1.25.0" --notes-file "$RUNNER_TEMP/notes.md" --latest
+          [[ "$(gh api "repos/$GH_REPO/commits/v1.25.0" --jq .sha)" == "$TARGET_SHA" ]]
+          gh release view v1.25.0 --repo "$GH_REPO" --json url,tagName,isDraft,isPrerelease,assets --jq '{url,tagName,isDraft,isPrerelease,assets:[.assets[] | {name,size,digest}]}'
+
