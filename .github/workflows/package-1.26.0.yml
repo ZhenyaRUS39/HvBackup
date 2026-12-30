@@ -1,0 +1,77 @@
+name: Release HvBackup v1.26.0
+on:
+  push:
+    branches: [codex/package-v1.26.0]
+    paths: [.github/workflows/package-1.26.0.yml]
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: hvbackup-release-v1.26.0
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.repository == 'ZhenyaRUS39/HvBackup'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_REPO: ZhenyaRUS39/HvBackup
+      TARGET_SHA: 50046b5b338961733d9a44b03fbb43d992bf5527
+    steps:
+      - name: Проверить исходники и скачать проверенную сборку Windows x64
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for commit in "$TARGET_SHA"; do
+            tree=$(gh api "repos/$GH_REPO/git/commits/$commit" --jq .tree.sha)
+            [[ "$tree" == 'b45d1fccdb7c4f0fb9dfd01f758265dbdcf1df26' ]]
+          done
+          [[ "$(gh api "repos/$GH_REPO/actions/runs/52730839368" --jq .conclusion)" == success ]]
+          [[ "$(gh api "repos/$GH_REPO/actions/runs/52730839368" --jq .head_sha)" == "$TARGET_SHA" ]]
+          gh api "repos/$GH_REPO/actions/artifacts/18233086365/zip" > build.zip
+          echo '8c59830e191eec9e80c2ef5e6e316db1b6742b376870032f6fba1fbbb1704c73  build.zip' | sha256sum --check --strict
+      - name: Проверить EXE и HTML и подготовить файлы релиза
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from hashlib import sha256
+          from pathlib import Path
+          from zipfile import ZipFile
+          with ZipFile('build.zip') as archive:
+              exe = archive.read('HvBackup.exe')
+              demo = archive.read('HvBackup.html').replace(b'\r\n', b'\n')
+          if exe[:2] != b'MZ' or len(exe) < 1000000 or '1.26.0'.encode('utf-16le') not in exe:
+              raise ValueError('Incorrect Windows binary or version')
+          if sha256(demo).hexdigest() != '46f215cd9400738b0d26c8e0d9180b758ab93446753997aec1e40730112b6469':
+              raise ValueError('HTML does not match the reviewed version')
+          Path('HvBackup-1.26.0.exe').write_bytes(exe)
+          Path('HvBackup-1.26.0.html').write_bytes(demo)
+          PY
+          sha256sum HvBackup-1.26.0.exe HvBackup-1.26.0.html
+      - name: Опубликовать стабильный релиз и проверить тег
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          **[Скачать HvBackup-1.26.0.exe для Windows x64](https://github.com/ZhenyaRUS39/HvBackup/releases/download/v1.26.0/HvBackup-1.26.0.exe)** · [Скачать HTML-демо](https://github.com/ZhenyaRUS39/HvBackup/releases/download/v1.26.0/HvBackup-1.26.0.html)
+
+          ### Home Assistant
+
+          В [интеграции HvBackup 1.1.0](https://github.com/ZhenyaRUS39/ha-hvbackup) можно запустить внеочередной бэкап, запросить остановку конкретного задания, снять ожидающую копию с очереди и изменить лимит скорости отдельной ВМ. Лимит действует во время передачи файлов программой и сохраняется для будущих запусков. На начальную выгрузку средствами Hyper-V он не влияет.
+
+          В настройках MQTT включите отправку статусов, запуск и отдельный флажок «Остановка, очередь и скорость». Старые подключения автоматически не получают новые права. Обе инструкции доступны в «Настройки → Основное».
+
+          [483 проверки Windows и тест MQTT с локальным брокером](https://github.com/ZhenyaRUS39/HvBackup/actions/runs/52730839368).
+
+          ### Перед запуском
+
+          Нужны Windows x64 с Hyper-V, права администратора и .NET 8 Desktop Runtime. Для трёх представлений нужен Microsoft Edge WebView2 Runtime. Если он недоступен, откроется классическое окно. HTML-демо работает в браузере с вымышленными данными.
+          NOTES
+          existing=$(gh api "repos/$GH_REPO/git/matching-refs/tags/v1.26.0" --jq '.[] | select(.ref == "refs/tags/v1.26.0") | .object.sha')
+          [[ -z "$existing" ]]
+          gh release create v1.26.0 HvBackup-1.26.0.exe HvBackup-1.26.0.html --repo "$GH_REPO" --target "$TARGET_SHA" --title "ГиперВ Резерв 1.26.0" --notes-file "$RUNNER_TEMP/notes.md" --latest
+          [[ "$(gh api "repos/$GH_REPO/commits/v1.26.0" --jq .sha)" == "$TARGET_SHA" ]]
+          gh release view v1.26.0 --repo "$GH_REPO" --json url,tagName,isDraft,isPrerelease,assets --jq '{url,tagName,isDraft,isPrerelease,assets:[.assets[] | {name,size,digest}]}'
+
