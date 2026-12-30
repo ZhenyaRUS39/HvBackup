@@ -203,7 +203,7 @@ internal static class WorkspacePlan
         GetDiskFreeSpaceEx(path.TrimEnd('\\', '/') + "\\",
             out var bytes, out _, out _) && bytes >= 0 ? bytes : null;
 
-    private static long? NetworkAvailable(AppSettings s)
+    internal static long? NetworkAvailable(AppSettings s)
     {
         if (NetworkShare.UncRoot(s.NetworkPath).Length == 0) return null;
         if (string.IsNullOrEmpty(s.NetworkUser)) return Available(s.NetworkPath);
@@ -215,7 +215,7 @@ internal static class WorkspacePlan
             return System.Security.Principal.WindowsIdentity.RunImpersonated(token, () => Available(s.NetworkPath));
     }
 
-    internal static (bool Low, string Text, long? FreeBytes, long? NasBytes) Space(AppSettings s, long bytes, Func<string,long?>? available = null)
+    internal static (bool Low, string Text, long? FreeBytes, long? NasBytes) Space(AppSettings s, long bytes, Func<string,long?>? available = null, Func<long?>? nasProbe = null)
     {
         bytes = Math.Max(0, bytes);
         var drives = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
@@ -245,7 +245,7 @@ internal static class WorkspacePlan
         long? nas = null;
         if (s.NetworkEnabled)
         {
-            try { nas = available != null ? available(s.NetworkPath) : NetworkAvailable(s); }
+            try { nas = nasProbe != null ? nasProbe() : available != null ? available(s.NetworkPath) : NetworkAvailable(s); }
             catch { nas = null; }
             var shortfall = nas < bytes * 1.1m;
             low |= shortfall;
