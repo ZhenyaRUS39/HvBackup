@@ -116,7 +116,7 @@ internal static class Program
         {
             if (Has(args, "--mqtt-tab"))
                 settings.Mqtt = new MqttSettings { Enabled = !Has(args, "--mqtt-off"), Host = "broker.example.org", Topic = "hvbackup/HV-01",
-                    Publish = true, AllowStart = true, Username = "hvbackup" };
+                    Publish = true, AllowStart = true, AllowControl = true, AllowRules = true, HomeAssistant = true, Username = "hvbackup" };
             using var settingsForm = new SettingsForm(settings);
             settingsForm.StartPosition = FormStartPosition.Manual;
             settingsForm.Location = new Point(-4000, -4000);
@@ -161,12 +161,12 @@ internal static class Program
         if (args.Any(a => a.Equals("--vm", StringComparison.OrdinalIgnoreCase) ||
                           a.Equals("--schedule", StringComparison.OrdinalIgnoreCase)))
         {
-            settings.SetPerVm("Win10-Test", new VmSettings
+            settings.SetPerVm("SQL-01", new VmSettings
             {
                 SpeedLimitMBps = 50,
                 KeepCopies = 3,
                 DeleteBeforeBackup = true,
-                BackupRoot = @"E:\Backups\Win10",
+                BackupRoot = @"E:\Backups\SQL-01",
                 UseOwnSchedule = true,
                 Schedule = ScheduleKind.Weekly,
                 Hour = 4,
@@ -174,9 +174,9 @@ internal static class Program
                 WeeklyDays = [1, 3, 5],
                 SecondRunMinutes = 16 * 60 + 30
             });
-            if (!settings.SelectedVms.Contains("Win10-Test")) settings.SelectedVms.Add("Win10-Test");
+            if (!settings.SelectedVms.Contains("SQL-01")) settings.SelectedVms.Add("SQL-01");
 
-            using var vmForm = new VmSettingsForm(settings, "Win10-Test");
+            using var vmForm = new VmSettingsForm(settings, "SQL-01");
             vmForm.StartPosition = FormStartPosition.Manual;
             vmForm.Location = new Point(-4000, -4000);
             vmForm.Show();

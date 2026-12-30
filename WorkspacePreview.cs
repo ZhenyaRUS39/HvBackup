@@ -8,7 +8,7 @@ public sealed partial class MainForm
     internal static int RenderWorkspacePreview(string path, int view)
     {
         var settings = new AppSettings { FtpTlsMode = 1 };
-        var day = new DateTime(2026, 12, 11);
+        var day = new DateTime(2026, 12, 30);
         using var form = new MainForm(settings, preview: true)
         {
             StartPosition = FormStartPosition.Manual, Location = new Point(-5000, -5000),
