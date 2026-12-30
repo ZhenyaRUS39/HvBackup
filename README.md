@@ -6,6 +6,16 @@
 Три вида одного рабочего окна показывают результаты, расписание и путь копии до хранилищ.
 Можно скачать [HTML-демонстрацию](Ui/Workspace.html) и открыть файл в браузере без подключения к Hyper-V.
 
+## Инструкции в картинках
+
+| Что хотите сделать | Посмотреть | Скачать для браузера |
+|---|---|---|
+| Настроить HvBackup, создать и восстановить копию | [PDF](docs/01-HvBackup-Windows.pdf) | [HTML](https://github.com/ZhenyaRUS39/HvBackup/raw/refs/heads/main/docs/01-HvBackup-Windows.html) |
+| Подключить Home Assistant через MQTT и добавить карточку | [PDF](docs/02-HvBackup-Home-Assistant.pdf) | [HTML](https://github.com/ZhenyaRUS39/ha-hvbackup/raw/refs/heads/main/docs/02-HvBackup-Home-Assistant.html) |
+
+В сборке из этой ветки обе инструкции доступны без интернета в **Настройки → Основное → Инструкции (PDF)**.
+На страницах 5–6 второго руководства показано, как включить редактирование панели и добавить карточку.
+
 ---
 
 ## Возможности

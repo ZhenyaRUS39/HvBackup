@@ -147,8 +147,46 @@ public sealed partial class SettingsForm : Form
                    "Чтобы изменить правило, откройте настройки нужной машины в списке."
         });
 
+        var guides = new FlowLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, WrapContents = false };
+        var windows = new RoundedButton { Text = "Работа с HvBackup", Width = 170, Height = 32 };
+        var homeAssistant = new RoundedButton { Text = "Подключение Home Assistant", Width = 220, Height = 32 };
+        windows.Click += (_, _) => OpenGuide("HvBackup.Windows.pdf");
+        homeAssistant.Click += (_, _) => OpenGuide("HvBackup.HomeAssistant.pdf");
+        guides.Controls.AddRange([windows, homeAssistant]);
+        AddRow(table, "Инструкции (PDF)", guides, 42);
+
         page.Controls.Add(table);
         return page;
+    }
+
+    private void OpenGuide(string name)
+    {
+        try
+        {
+            using var pdf = typeof(SettingsForm).Assembly.GetManifestResourceStream(name)
+                ?? throw new FileNotFoundException("Встроенная инструкция не найдена.", name);
+            var dir = Directory.CreateDirectory(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "HvBackup", "Guides"));
+            var path = Path.Combine(dir.FullName, name);
+            // Не заменяем уже открытую копию, если содержимое не изменилось.
+            using var data = new MemoryStream();
+            pdf.CopyTo(data);
+            var bytes = data.ToArray();
+            if (!File.Exists(path) || !File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes))
+            {
+                var temp = Path.Combine(dir.FullName, Path.GetRandomFileName());
+                using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write))
+                    output.Write(bytes);
+                try { File.Move(temp, path, overwrite: true); }
+                finally { File.Delete(temp); }
+            }
+            Process.Start(new ProcessStartInfo { FileName = path, UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "Не удалось открыть инструкцию. " + ex.Message,
+                "HvBackup", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
     }
 
     // ─────────────────────────── Вкладка «Сетевая папка» ───────────────────────────

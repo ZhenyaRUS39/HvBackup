@@ -4,6 +4,13 @@ internal static class WorkspaceTests
 {
     internal static void Run(Action<string, bool> check)
     {
+        foreach (var name in new[] { "HvBackup.Windows.pdf", "HvBackup.HomeAssistant.pdf" })
+        {
+            using var pdf = typeof(WorkspaceTests).Assembly.GetManifestResourceStream(name);
+            using var reader = pdf == null ? null : new BinaryReader(pdf);
+            check("Встроенная инструкция " + name, reader != null && reader.ReadBytes(5).AsSpan().SequenceEqual("%PDF-"u8));
+        }
+
         var friday = new DateTime(2026, 12, 11);
         var rule = new VmSettings { Schedule = ScheduleKind.Weekly, WeeklyDays = [1,5],
             Hour = 16, Minute = 30, SecondRunMinutes = 270 };
