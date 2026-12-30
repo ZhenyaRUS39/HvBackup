@@ -284,7 +284,7 @@ public sealed partial class MainForm
         _sent = now;
     }
 
-    private async Task RefreshVmsAsync()
+    private async Task RefreshVmsAsync(string? refreshId = null)
     {
         if (_loading || IsDisposed) return;
         _loading = true;
@@ -315,6 +315,7 @@ public sealed partial class MainForm
         finally
         {
             _loading = false;
+            _refreshId = refreshId;
             if (!IsDisposed) { _btnRefresh.Enabled = !_busy; _dirty = true; }
             if (!IsDisposed) PublishMqttStatus();
         }

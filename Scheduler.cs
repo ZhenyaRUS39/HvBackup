@@ -80,19 +80,27 @@ public sealed class BackupScheduler : IDisposable
             _intervals.Remove(stale);
         }
 
-        foreach (var vm in names)
+        foreach (var vm in names) RecalculateFor(vm, now);
+    }
+
+    internal void RecalculateFor(string vm, DateTime now)
+    {
+        if (!_settings.SelectedVms.Contains(vm, StringComparer.OrdinalIgnoreCase))
         {
-            // Запись настроек другой ВМ не должна отодвигать ещё не выполненный интервал.
-            if (_settings.PerVmSettings(vm) is { Schedule: ScheduleKind.EveryMinutes } rule)
-            {
-                var signature = (rule.EveryMinutes, rule.LastRunUtc);
-                if (_intervals.TryGetValue(vm, out var previous) && previous == signature && _nextByVm.ContainsKey(vm))
-                    continue;
-                _intervals[vm] = signature;
-            }
-            else _intervals.Remove(vm);
-            _nextByVm[vm] = ComputeNextFor(now, vm);
+            _nextByVm.Remove(vm);
+            _intervals.Remove(vm);
+            return;
         }
+        // Не отодвигаем уже назначенный интервал при сохранении прежнего правила.
+        if (_settings.PerVmSettings(vm) is { Schedule: ScheduleKind.EveryMinutes } rule)
+        {
+            var signature = (rule.EveryMinutes, rule.LastRunUtc);
+            if (_intervals.TryGetValue(vm, out var previous) && previous == signature && _nextByVm.ContainsKey(vm))
+                return;
+            _intervals[vm] = signature;
+        }
+        else _intervals.Remove(vm);
+        _nextByVm[vm] = ComputeNextFor(now, vm);
     }
 
     private void Tick()

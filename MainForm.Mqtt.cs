@@ -6,6 +6,7 @@ public sealed partial class MainForm
     private Task _closingMqtt = Task.CompletedTask;
     private long _nextMqttStatus;
     private object? _mqttProgress;
+    private string? _refreshId;
 
     private void ApplyMqttSettings()
     {
@@ -37,8 +38,34 @@ public sealed partial class MainForm
     private MqttAck SubmitMqtt(MqttCommand request)
     {
         if (_preview || _lifetime.IsCancellationRequested || !_settings.Mqtt.CanStart ||
-            _mqtt?.Config != _settings.Mqtt || _error.Length != 0 || _loading && _machines.Count == 0)
+            _mqtt?.Config != _settings.Mqtt)
             return request.Reject("unavailable");
+        if (request.Action == "refresh")
+        {
+            if (_loading || !_settings.Mqtt.Publish) return request.Reject("busy");
+            _ = RefreshVmsAsync(request.RequestId);
+            return new(request.RequestId, null, null, null, Action: "refresh");
+        }
+        if (_error.Length != 0 || _loading && _machines.Count == 0)
+            return request.Reject("unavailable");
+        if (request.Action == "rule")
+        {
+            if (!_settings.Mqtt.CanEditRules) return request.Reject("rules_disabled");
+            if (_loading || _restoring || Application.OpenForms.OfType<VmSettingsForm>().Any(f => f.VmName == request.Vm))
+                return request.Reject("settings_busy");
+            if (!_machines.Any(m => m.Name == request.Vm)) return request.Reject("unknown_vm");
+            var saved = request.SaveRule(_settings, SettingsStore.TrySave);
+            if (!saved.Accepted) return saved;
+            _scheduler.RecalculateFor(request.Vm, DateTime.Now);
+            TrackSchedules();
+            SyncVmSelection();
+            UpdateScheduleBadges();
+            UpdateStatus();
+            _dirty = true;
+            AppLog.Info($"MQTT. Расписание «{request.Vm}» изменено. Режим {request.Rule!.Mode}.");
+            PublishMqttStatus();
+            return saved;
+        }
         if (request.Action != "start")
         {
             if (!_settings.Mqtt.CanControl) return request.Reject("control_disabled");
@@ -116,6 +143,8 @@ public sealed partial class MainForm
             {
                 time = DateTimeOffset.UtcNow, host = Environment.MachineName, version = AppVersion.Value,
                 commandsEnabled = _settings.Mqtt.CanStart, controlEnabled = _settings.Mqtt.CanControl,
+                rulesEnabled = _settings.Mqtt.CanEditRules, refreshEnabled = _settings.Mqtt.CanStart,
+                refreshId = _refreshId, refreshFailed = _error.Length > 0, timeZone = TimeZoneInfo.Local.Id,
                 state = busy ? "running" : _restoring ? "restoring" : _error.Length > 0 ? "error" :
                     _loading ? "loading" : _queue.Items.Count > 0 ? "queued" : "idle",
                 active = _active == null ? null : new
@@ -134,6 +163,7 @@ public sealed partial class MainForm
                     return new
                     {
                         vm = m.Name, power = m.State, auto, nextUtc = auto ? _scheduler.NextRunFor(m.Name)?.ToUniversalTime() : null,
+                        rule = MqttRule.From(_settings.PerVmSettings(m.Name) ?? _settings.CreateRule(m.Name)),
                         speedLimitMBps = _settings.PerVmSettings(m.Name)?.SpeedLimitMBps ?? _settings.SpeedLimitMBps,
                         lastStartUtc = previous?.Start.ToUniversalTime(), lastResult = previous?.State,
                         lowSpace = storage?.Low, freeBytes = _settings.Mqtt.HomeAssistant ? storage?.FreeBytes : null,

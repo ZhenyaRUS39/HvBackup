@@ -85,6 +85,42 @@ internal static class MqttTests
             config.ForVm("B").SpeedLimitMBps == 9 && config.SelectedVms.Count == 0);
         check("Ноль убирает ограничение", (speed with { SpeedLimitMBps = 0 }).SaveSpeed(config, _ => true, running).Accepted &&
             running.LimitBytes() == 0 && config.ForVm("VM").SpeedLimitMBps == 0);
+        check("Редактирование расписаний требует явного разрешения", !legacy.CanEditRules &&
+            (legacy with { AllowRules = true }).CanEditRules && !(disabled with { AllowRules = true }).CanEditRules);
+        check("Обновление без ВМ только с requestId", Parse("refresh", """{"requestId":"r"}""")?.Action == "refresh" &&
+            Parse("refresh", """{"vm":"VM","requestId":"r"}""") == null && Parse("refresh", "{}") == null);
+        var weekly = new MqttCommand("VM", "r", "rule", Rule: new("weekly", "03:07", "20:01", "1,3,0"));
+        check("Сбой записи сохраняет прежний график", !weekly.SaveRule(config, _ => false).Accepted &&
+            config.SelectedVms.Count == 0 && config.ForVm("VM").Schedule != ScheduleKind.Weekly);
+        check("Сохраняем дни и два времени только у выбранной ВМ",
+            Parse("rule", MqttProtocol.Json(weekly)) == weekly && weekly.SaveRule(config, _ => true).Accepted &&
+            config.SelectedVms.SequenceEqual(["VM"]) && MqttRule.From(config.PerVmSettings("VM")!) == weekly.Rule &&
+            config.ForVm("VM").KeepCopies == 7 && config.ForVm("B").SpeedLimitMBps == 9);
+        check("Неверные правила и лишние поля отклоняются", new[]
+        {
+            """{"mode":"interval","minutes":0}""", """{"mode":"interval","minutes":43201}""",
+            """{"mode":"weekly","days":"1,1","time":"01:00"}""", """{"mode":"weekly","days":"7","time":"01:00"}""",
+            """{"mode":"daily","time":"24:00"}""", """{"mode":"daily","time":"05:60"}""",
+            """{"mode":"daily","time":"01:00","second":"01:00"}""", """{"mode":"off","path":"x"}""",
+            """{"mode":"off","mode":"off"}""", """{"mode":"weekly","time":"03:00"}"""
+        }.All(x => Parse("rule", "{\"requestId\":\"r\",\"vm\":\"VM\",\"rule\":" + x + "}") == null));
+        using var scheduler = new BackupScheduler(config);
+        var monday = new DateTime(2026, 12, 28, 4, 0, 0);
+        scheduler.Recalculate(monday);
+        check("Следующий бэкап сегодня вечером", scheduler.NextRunFor("VM") == monday.Date.AddHours(20).AddMinutes(1));
+        var interval = weekly with { Vm = "B", Rule = new("interval", Minutes: 75) };
+        interval.SaveRule(config, _ => true);
+        scheduler.RecalculateFor("B", monday);
+        var off = weekly with { Rule = new("off") };
+        off.SaveRule(config, _ => true);
+        scheduler.RecalculateFor("VM", monday.AddMinutes(10));
+        check("Пауза сохраняет часы и не отодвигает соседнюю ВМ", scheduler.NextRunFor("VM") == null &&
+            scheduler.NextRunFor("B") == monday.AddMinutes(75) && MqttRule.From(config.PerVmSettings("VM")!) == weekly.Rule);
+        var daily = weekly with { Rule = new("daily", "00:00") };
+        daily.SaveRule(config, _ => true);
+        scheduler.RecalculateFor("VM", monday);
+        check("Ежедневно в полночь без второго запуска", scheduler.NextRunFor("VM") == monday.Date.AddDays(1) &&
+            MqttRule.From(config.PerVmSettings("VM")!) == daily.Rule);
         var start = new MqttCommand("vm", "test");
         check("MQTT исключает активную ВМ", queue.StartFromMqtt(start, ["VM"], new("VM", "manual")).Reason == "busy");
         check("MQTT отклоняет неизвестную ВМ", queue.StartFromMqtt(start, ["VM1"], null).Reason == "unknown_vm" && queue.Items.Count == 0);

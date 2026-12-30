@@ -40,7 +40,7 @@ using var generated = csr.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1),
 using var cert = new X509Certificate2(generated.Export(X509ContentType.Pfx));
 var config = new MqttSettings
 {
-    Host = "127.0.0.1", Port = port, Tls = false, HomeAssistant = true, Publish = true, AllowStart = true, AllowControl = true,
+    Host = "127.0.0.1", Port = port, Tls = false, HomeAssistant = true, Publish = true, AllowStart = true, AllowControl = true, AllowRules = true,
     Username = "backup", PasswordProtected = Dpapi.Protect("test-password"), Topic = "hvbackup/test"
 };
 var serverOptions = new MqttServerOptionsBuilder().WithDefaultEndpoint()
@@ -95,8 +95,12 @@ var requestId = MqttCommand.Parse(new ReadOnlySequence<byte>(Encoding.UTF8.GetBy
 await Send(command, true);
 var queue = new BackupQueue();
 var accepted = 0;
+var rules = new AppSettings();
+var saved = 0;
 MqttAck Submit(MqttCommand request)
 {
+    if (request.Action == "refresh") return new(request.RequestId, null, null, null, Action: "refresh");
+    if (request.Action == "rule") return request.SaveRule(rules, _ => Interlocked.Increment(ref saved) > 0);
     if (request.Action == "speed") return new(request.RequestId, request.Vm, null, null, SpeedLimitMBps: request.SpeedLimitMBps);
     if (request.Action is "stop" or "dequeue") return new(request.RequestId, request.Vm, request.JobId, null);
     var answer = queue.StartFromMqtt(request, ["Файлы"], null);
@@ -153,6 +157,13 @@ try
     }
     await Send(MqttProtocol.Json(new MqttCommand("Файлы", "speed-id", "stop", job.Id)), action: "stop");
     await Until(() => received.Any(x => x.Payload.Contains("speed-id") && x.Payload.Contains("request_id_conflict")));
+    await Send("""{"requestId":"refresh-id"}""", action: "refresh");
+    await Until(() => Seen("ack", "refresh-id"));
+    var weekly = new MqttCommand("Файлы", "week-id", "rule", Rule: new("weekly", "02:45", "21:15", "1,5"));
+    await Send(MqttProtocol.Json(weekly), action: "rule");
+    await Send(MqttProtocol.Json(weekly), action: "rule");
+    await Until(() => received.Any(x => x.Topic.EndsWith("/ack") && x.Payload.Contains("week-id") && x.Payload.Contains("duplicate\":true")));
+    Require(saved == 1 && MqttRule.From(rules.PerVmSettings("Файлы")!) == weekly.Rule, "refresh and idempotent per-VM schedule");
     await Send("", true);
 }
 finally { await link.ChangeSettingsAsync(); }
