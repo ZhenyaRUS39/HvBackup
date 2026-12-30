@@ -1,0 +1,85 @@
+name: Release HvBackup v1.22.0
+on:
+  push:
+    branches: [codex/package-v1.22.0]
+    paths: [.github/workflows/package-1.22.0.yml]
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: hvbackup-release-v1.22.0
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.repository == 'ZhenyaRUS39/HvBackup'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_REPO: ZhenyaRUS39/HvBackup
+      TARGET_SHA: b4228375dea3c618eb65f8703a5bf9ff06b009e4
+    steps:
+      - name: Проверить исходники и скачать проверенную сборку Windows x64
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for commit in "$TARGET_SHA" 300a1e00ca15c81573af43c5763a5f6437c5d4db; do
+            tree=$(gh api "repos/$GH_REPO/git/commits/$commit" --jq .tree.sha)
+            [[ "$tree" == '3f24032b75446a86e5d3904fefa551ca84bcb681' ]]
+          done
+          [[ "$(gh api "repos/$GH_REPO/actions/runs/48957776841" --jq .conclusion)" == success ]]
+          gh api "repos/$GH_REPO/actions/artifacts/16610335595/zip" > build.zip
+          echo '5b73b09432216f72e4ea282d06e6647412f765d25d6506dcf580715e2cfd2a21  build.zip' | sha256sum --check --strict
+      - name: Проверить EXE и HTML и подготовить файлы релиза
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from hashlib import sha256
+          from pathlib import Path
+          from zipfile import ZipFile
+          with ZipFile('build.zip') as archive:
+              exe = archive.read('HvBackup.exe')
+              demo = archive.read('HvBackup.html').replace(b'\r\n', b'\n')
+          if exe[:2] != b'MZ' or len(exe) < 1000000 or '1.22.0'.encode('utf-16le') not in exe:
+              raise ValueError('Incorrect Windows binary or version')
+          if sha256(demo).hexdigest() != '4bc9bb06067fcde4dc49ef02ec91f5eb61cf5704a9c140671fc2fe1c83372374':
+              raise ValueError('HTML does not match the reviewed version')
+          Path('HvBackup-1.22.exe').write_bytes(exe)
+          Path('HvBackup-1.22.html').write_bytes(demo)
+          PY
+          sha256sum HvBackup-1.22.exe HvBackup-1.22.html
+      - name: Опубликовать стабильный релиз и проверить тег
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          **[Скачать HvBackup-1.22.exe для Windows x64](https://github.com/ZhenyaRUS39/HvBackup/releases/download/v1.22.0/HvBackup-1.22.exe)** · [Скачать HTML-демо](https://github.com/ZhenyaRUS39/HvBackup/releases/download/v1.22.0/HvBackup-1.22.html)
+
+          ### Три вида одного окна
+
+          - **Alt+1 · Диспетчер** показывает состояние ВМ, время следующего запуска и число копий на диске, NAS и FTP/FTPS.
+          - **Alt+2 · Суточная шкала** показывает расписание, пересечения, пропуски и ход копирования.
+          - **Alt+3 · Карта копий** показывает, куда дошла копия. При сбое можно повторить отправку в выбранное хранилище без нового экспорта.
+
+          Все три вида используют светлую тему. При переключении сохраняется выбранная ВМ, при перезапуске — последний вид.
+
+          ### Другие изменения
+
+          - Очередь заданий, оценка свободного места и длительности копирования, фильтры журнала, уведомления Windows и необязательный HTTPS webhook.
+          - Защита важных версий от ротации, в том числе до заданной даты. Копии, ожидающие отправки, также сохраняются.
+          - Сверка SHA-256 для новых копий, проверка цепочек виртуальных дисков и пробная загрузка клона без сети. Для пробы поддерживается одна однозначная цепочка системного диска. Клон остаётся для осмотра и ручного удаления.
+
+          ### Перед запуском
+
+          Нужны Windows x64 с Hyper-V, права администратора и .NET 8 Desktop Runtime. Для трёх видов нужен Microsoft Edge WebView2 Runtime. Если он недоступен, откроется классическое окно. HTML-демо работает в браузере с вымышленными данными.
+
+          Для сверки SHA-256 программа читает файлы обратно с NAS и FTP/FTPS. Учитывайте дополнительное время и входящий трафик примерно в объёме копии.
+
+          [413 автоматических проверок прошли успешно](https://github.com/ZhenyaRUS39/HvBackup/actions/runs/48957776841). Перед эксплуатацией проверьте создание и восстановление тестовой ВМ на своём хосте. Реальный Hyper-V, внешний NAS и FTPS в этих проверках не использовались.
+          NOTES
+          existing=$(gh api "repos/$GH_REPO/git/matching-refs/tags/v1.22.0" --jq '.[] | select(.ref == "refs/tags/v1.22.0") | .object.sha')
+          [[ -z "$existing" ]]
+          gh release create v1.22.0 HvBackup-1.22.exe HvBackup-1.22.html --repo "$GH_REPO" --target "$TARGET_SHA" --title "ГиперВ Резерв 1.22" --notes-file "$RUNNER_TEMP/notes.md" --latest
+          [[ "$(gh api "repos/$GH_REPO/commits/v1.22.0" --jq .sha)" == "$TARGET_SHA" ]]
+          gh release view v1.22.0 --repo "$GH_REPO" --json url,tagName,isDraft,isPrerelease,assets --jq '{url,tagName,isDraft,isPrerelease,assets:[.assets[] | {name,size,digest}]}'

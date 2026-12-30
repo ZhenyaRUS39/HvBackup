@@ -1,0 +1,45 @@
+name: Release HvBackup v1.21.0
+on:
+  push:
+    branches: [codex/package-v1.21.0]
+    paths: [.github/workflows/package-1.21.0.yml]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: 16495441839
+          run-id: 48732094405
+          repository: ZhenyaRUS39/HvBackup
+          github-token: ${{ github.token }}
+          merge-multiple: true
+      - name: Проверить файл и опубликовать v1.21.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ZhenyaRUS39/HvBackup
+        run: |
+          set -euo pipefail
+          echo '05004b6e96811161bb13c87a02b4cfe4f2b9db9dfb3b6b8517f43101c71a9f70  HvBackup-1.21.exe' | sha256sum --check --strict
+          comparison=$(gh api 'repos/ZhenyaRUS39/HvBackup/compare/aef93034be3d56c7d72463586aabfdb079728321...main' --jq '.status')
+          [[ "$comparison" == 'ahead' || "$comparison" == 'identical' ]]
+          cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
+          ### Что изменилось
+
+          - У каждой виртуальной машины теперь своё правило. При обновлении прежние настройки переносятся в правила ВМ.
+          - Нажмите **«Настроить»** в строке машины или выделите её и нажмите **«Настроить бэкап»**. Выберите «Ежедневно» или «По дням недели», задайте первое время и отметьте **«Второй запуск»** для второй копии в тот же день.
+          - В журнале справа видны дата и время. Кнопка **«Настройки»** стала крупнее.
+          - Исправлены отправка копий после экспорта и ротация во всех трёх режимах. После успешной записи остаются последние N копий этой ВМ. При лимите 2 после четвёртого запуска сохраняются третья и четвёртая копии.
+          - При сбое отправки задание сообщает об ошибке и сохраняет локальную копию.
+
+          Оставляйте место ещё для одной копии. Для FTP требуются просмотр каталогов, чтение `vm-info.json`, переименование каталогов и удаление старых копий.
+
+          Если вы используете MCP или REST, указывайте `vm` при записи правил. Для второго времени используется `secondTime` в формате `HH:mm`.
+
+          Скачайте **HvBackup-1.21.exe**. Для запуска нужны Windows x64 с Hyper-V, права администратора и .NET 8 Desktop Runtime.
+          NOTES
+          gh release create v1.21.0 HvBackup-1.21.exe --repo "$GH_REPO" --target aef93034be3d56c7d72463586aabfdb079728321 --title "ГиперВ Резерв 1.21" --notes-file "$RUNNER_TEMP/release-notes.md" --latest
+

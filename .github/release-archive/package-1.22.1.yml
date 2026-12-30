@@ -1,0 +1,76 @@
+name: Release HvBackup v1.22.1
+on:
+  push:
+    branches: [codex/package-v1.22.1]
+    paths: [.github/workflows/package-1.22.1.yml]
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: hvbackup-release-v1.22.1
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.repository == 'ZhenyaRUS39/HvBackup'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_REPO: ZhenyaRUS39/HvBackup
+      TARGET_SHA: d341a39f4f9ed42ce830d8730c74f2fe10857fae
+    steps:
+      - name: Проверить исходники и скачать проверенную сборку Windows x64
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for commit in "$TARGET_SHA" cdb89031d006bf10aa211015c420c071f4fb4989; do
+            tree=$(gh api "repos/$GH_REPO/git/commits/$commit" --jq .tree.sha)
+            [[ "$tree" == 'd0c35a1e1d5129697a26a380c5c985db626ff569' ]]
+          done
+          [[ "$(gh api "repos/$GH_REPO/actions/runs/49227185047" --jq .conclusion)" == success ]]
+          [[ "$(gh api "repos/$GH_REPO/actions/runs/49227185047" --jq .head_sha)" == "$TARGET_SHA" ]]
+          gh api "repos/$GH_REPO/actions/artifacts/16722917968/zip" > build.zip
+          echo 'db8f37bc6f9acb8dc5c38b026387a8d65acd5444ccdd09516e41e4a64c3ea038  build.zip' | sha256sum --check --strict
+      - name: Проверить EXE и HTML и подготовить файлы релиза
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from hashlib import sha256
+          from pathlib import Path
+          from zipfile import ZipFile
+          with ZipFile('build.zip') as archive:
+              exe = archive.read('HvBackup.exe')
+              demo = archive.read('HvBackup.html').replace(b'\r\n', b'\n')
+          if exe[:2] != b'MZ' or len(exe) < 1000000 or '1.22.1'.encode('utf-16le') not in exe:
+              raise ValueError('Incorrect Windows binary or version')
+          if sha256(demo).hexdigest() != '97c7a44bf221774ce96c762db81fe2c75fe718a3317815c56904076be20d5d07':
+              raise ValueError('HTML does not match the reviewed version')
+          Path('HvBackup-1.22.1.exe').write_bytes(exe)
+          Path('HvBackup-1.22.1.html').write_bytes(demo)
+          PY
+          sha256sum HvBackup-1.22.1.exe HvBackup-1.22.1.html
+      - name: Опубликовать стабильный релиз и проверить тег
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          **[Скачать HvBackup-1.22.1.exe для Windows x64](https://github.com/ZhenyaRUS39/HvBackup/releases/download/v1.22.1/HvBackup-1.22.1.exe)** · [Скачать HTML-демо](https://github.com/ZhenyaRUS39/HvBackup/releases/download/v1.22.1/HvBackup-1.22.1.html)
+
+          ### Единая верхняя панель
+
+          - Вкладки «Диспетчер», «Суточная шкала» и «Карта копий» всегда расположены сверху в один ряд. При переключении очередь, журнал, обновление и настройки остаются на своих местах.
+          - В «Диспетчере» таблица виртуальных машин занимает всю ширину окна. Кнопка «Восстановить из папки» находится справа от заголовка «Виртуальные машины».
+          - Переключаться можно мышью или сочетаниями Alt+1, Alt+2 и Alt+3. Выбранная виртуальная машина сохраняется.
+
+          Положение вкладок и кнопок проверено на девяти размерах окна при масштабе 125%. [Все 413 автоматических проверок прошли успешно](https://github.com/ZhenyaRUS39/HvBackup/actions/runs/49227185047). Интерфейс проверен на демонстрационных данных. Реальные ВМ, внешний NAS и FTPS в тестах не использовались.
+
+          ### Перед запуском
+
+          Нужны Windows x64 с Hyper-V, права администратора и .NET 8 Desktop Runtime. Для трёх представлений нужен Microsoft Edge WebView2 Runtime. Если он недоступен, откроется классическое окно. HTML-демо работает в браузере с вымышленными данными.
+          NOTES
+          existing=$(gh api "repos/$GH_REPO/git/matching-refs/tags/v1.22.1" --jq '.[] | select(.ref == "refs/tags/v1.22.1") | .object.sha')
+          [[ -z "$existing" ]]
+          gh release create v1.22.1 HvBackup-1.22.1.exe HvBackup-1.22.1.html --repo "$GH_REPO" --target "$TARGET_SHA" --title "ГиперВ Резерв 1.22.1" --notes-file "$RUNNER_TEMP/notes.md" --latest
+          [[ "$(gh api "repos/$GH_REPO/commits/v1.22.1" --jq .sha)" == "$TARGET_SHA" ]]
+          gh release view v1.22.1 --repo "$GH_REPO" --json url,tagName,isDraft,isPrerelease,assets --jq '{url,tagName,isDraft,isPrerelease,assets:[.assets[] | {name,size,digest}]}'

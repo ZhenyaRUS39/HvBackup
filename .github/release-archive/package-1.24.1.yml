@@ -1,0 +1,91 @@
+name: Release HvBackup v1.24.1
+on:
+  push:
+    branches: [codex/package-v1.24.1]
+    paths: [.github/workflows/package-1.24.1.yml]
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: hvbackup-release-v1.24.1
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.repository == 'ZhenyaRUS39/HvBackup'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_REPO: ZhenyaRUS39/HvBackup
+      TARGET_SHA: 519c9579507e2e2c38a137582b957b1833a8445e
+    steps:
+      - name: Проверить исходники и скачать проверенную сборку Windows x64
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for commit in "$TARGET_SHA" 05b0c1100cf624c0b27de044e5731bbf315ef5f7; do
+            tree=$(gh api "repos/$GH_REPO/git/commits/$commit" --jq .tree.sha)
+            [[ "$tree" == 'a0574f9a3e4949ed72dc605b3f9522dfdb6f6807' ]]
+          done
+          [[ "$(gh api "repos/$GH_REPO/actions/runs/50247780934" --jq .conclusion)" == success ]]
+          [[ "$(gh api "repos/$GH_REPO/actions/runs/50247780934" --jq .head_sha)" == "$TARGET_SHA" ]]
+          gh api "repos/$GH_REPO/actions/artifacts/17205305280/zip" > build.zip
+          echo '141c24b56b28421133b764278718a0259132a70b53ed12b18b101cf1544f1b12  build.zip' | sha256sum --check --strict
+      - name: Проверить EXE и HTML и подготовить файлы релиза
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from hashlib import sha256
+          from pathlib import Path
+          from zipfile import ZipFile
+          with ZipFile('build.zip') as archive:
+              exe = archive.read('HvBackup.exe')
+              demo = archive.read('HvBackup.html').replace(b'\r\n', b'\n')
+          if exe[:2] != b'MZ' or len(exe) < 1000000 or '1.24.1'.encode('utf-16le') not in exe:
+              raise ValueError('Incorrect Windows binary or version')
+          if sha256(demo).hexdigest() != '46f215cd9400738b0d26c8e0d9180b758ab93446753997aec1e40730112b6469':
+              raise ValueError('HTML does not match the reviewed version')
+          Path('HvBackup-1.24.1.exe').write_bytes(exe)
+          Path('HvBackup-1.24.1.html').write_bytes(demo)
+          PY
+          sha256sum HvBackup-1.24.1.exe HvBackup-1.24.1.html
+      - name: Опубликовать стабильный релиз и проверить тег
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          **[Скачать HvBackup-1.24.1.exe для Windows x64](https://github.com/ZhenyaRUS39/HvBackup/releases/download/v1.24.1/HvBackup-1.24.1.exe)** · [Скачать HTML-демо](https://github.com/ZhenyaRUS39/HvBackup/releases/download/v1.24.1/HvBackup-1.24.1.html)
+
+          ### Как полностью отключить MQTT
+
+          В **Настройки → MQTT** снимите флажок **«Включить MQTT»** и нажмите **«Сохранить»**. HvBackup отключится от брокера, перестанет публиковать данные, принимать команды и переподключаться. Ожидающие команды MQTT будут сняты с очереди. Начатая копия продолжится, расписания и ручной запуск останутся доступны.
+
+          Адрес, пароль, топик и выбранные режимы сохранятся. После перезапуска MQTT останется выключенным. У тех, кто обновляется с 1.24.0, сохраняется прежнее состояние. При новой установке MQTT выключен.
+
+          ### Как запустить бэкап из MQTT-клиента
+
+          1. Включите MQTT и **«Разрешить запуск бэкапов по MQTT»**. Для получения результата включите также **«Отправлять статусы и события»**. Сохраните настройки и оставьте программу запущенной.
+          2. В **Настройки → MQTT → Команды и легенда** выберите ВМ. Окно покажет топики вашего хоста и соберёт готовый JSON.
+          3. В MQTT-клиенте на том же брокере подпишитесь на топик ответа `ack` и событий `events`. В разделе **Publish** вставьте скопированные **Topic** и **Payload**. Установите QoS 1, отключите Retain и отправьте сообщение.
+          4. Найдите в `ack` подтверждение с `jobId`, а в `events` — результат с тем же идентификатором. Для следующей копии нажмите **«Новый запрос»** и скопируйте обновлённый JSON.
+
+          Пример для топика `hvbackup/HV-01/command/start`
+
+          ```json
+          {"vm":"SQL-01","requestId":"backup-001"}
+          ```
+
+          Во вкладках **«Топики»**, **«Легенда»** и **«Ответы и ошибки»** собраны адреса, статусы и коды отказа. [Инструкция по MQTT](https://github.com/ZhenyaRUS39/HvBackup#mqtt) · [Окно команд](https://github.com/ZhenyaRUS39/HvBackup/blob/v1.24.1/docs/screenshots/09-mqtt-start.png)
+
+          [Проверки сборки · 471 самопроверка и интеграционный тест с локальным брокером](https://github.com/ZhenyaRUS39/HvBackup/actions/runs/50247780934). Рабочий брокер и реальные ВМ не использовались.
+
+          ### Перед запуском
+
+          Нужны Windows x64 с Hyper-V, права администратора и .NET 8 Desktop Runtime. Для трёх представлений нужен Microsoft Edge WebView2 Runtime. Если он недоступен, откроется классическое окно. HTML-демо работает в браузере с вымышленными данными.
+          NOTES
+          existing=$(gh api "repos/$GH_REPO/git/matching-refs/tags/v1.24.1" --jq '.[] | select(.ref == "refs/tags/v1.24.1") | .object.sha')
+          [[ -z "$existing" ]]
+          gh release create v1.24.1 HvBackup-1.24.1.exe HvBackup-1.24.1.html --repo "$GH_REPO" --target "$TARGET_SHA" --title "ГиперВ Резерв 1.24.1" --notes-file "$RUNNER_TEMP/notes.md" --latest
+          [[ "$(gh api "repos/$GH_REPO/commits/v1.24.1" --jq .sha)" == "$TARGET_SHA" ]]
+          gh release view v1.24.1 --repo "$GH_REPO" --json url,tagName,isDraft,isPrerelease,assets --jq '{url,tagName,isDraft,isPrerelease,assets:[.assets[] | {name,size,digest}]}'
