@@ -192,9 +192,9 @@ internal static class WorkspacePlan
         }
     }
 
-    internal static (bool Low, string Text) Space(AppSettings s, long bytes, Func<string,long?>? available = null)
+    internal static (bool Low, string Text, long? FreeBytes) Space(AppSettings s, long bytes, Func<string,long?>? available = null)
     {
-        if (bytes <= 0) return (false, "Размер будущей копии пока неизвестен");
+        if (bytes <= 0) return (false, "Размер будущей копии пока неизвестен", null);
         var drives = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         void Add(string path)
         {
@@ -204,6 +204,7 @@ internal static class WorkspacePlan
         Add(s.BackupRoot);
         if (s.Mode == CopyMode.HotExport && s.SpeedLimitMBps > 0)
             Add(string.IsNullOrWhiteSpace(s.ExportTempRoot) ? Path.GetTempPath() : s.ExportTempRoot);
+        long? backupFree = null;
         var low = false;
         var lines = new List<string>();
         foreach (var (root, need) in drives)
@@ -211,12 +212,13 @@ internal static class WorkspacePlan
             long? free;
             try { free = available != null ? available(root) : new DriveInfo(root).AvailableFreeSpace; }
             catch { free = null; }
+            if (string.Equals(root, Path.GetPathRoot(s.BackupRoot), StringComparison.OrdinalIgnoreCase)) backupFree = free;
             var reserve = (long)Math.Ceiling(need * 0.10);
             if (free < need + reserve) low = true;
             var left = free.HasValue ? "свободно " + ThrottledCopier.FormatBytes(free.Value) : "свободное место неизвестно";
             lines.Add($"{root.TrimEnd('\\')} {left}, нужно ≈ {ThrottledCopier.FormatBytes(need)} + 10% запаса");
         }
-        return (low, (low ? "Возможно, не хватит места. " : "") + string.Join(" · ", lines));
+        return (low, (low ? "Возможно, не хватит места. " : "") + string.Join(" · ", lines), backupFree);
     }
 }
 internal sealed class WorkspaceAlerts

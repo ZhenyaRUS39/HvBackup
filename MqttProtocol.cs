@@ -12,6 +12,8 @@ public sealed record MqttSettings
     // В 1.24.0 флага не было. Для таких настроек сохраняем прежний выбор режимов.
     private readonly bool? _enabled;
     public bool Enabled { get => _enabled ?? (Publish || AllowStart); init => _enabled = value; }
+    public bool HomeAssistant { get; init; }
+    internal string DiscoveryTopic => "hvbackup/discovery/" + ClientId;
     public bool Publish { get; init; }
     public bool AllowStart { get; init; }
     public string Host { get; init; } = "";
@@ -27,6 +29,7 @@ public sealed record MqttSettings
     internal string? Validate()
     {
         if (!Enabled) return "MQTT выключен.";
+        if (HomeAssistant && !Publish) return "Для Home Assistant включите отправку статусов и событий.";
         if (!Publish && !AllowStart) return "Выберите публикацию, приём команд или выключите MQTT.";
         if (string.IsNullOrWhiteSpace(Host) || Uri.CheckHostName(Host) == UriHostNameType.Unknown)
             return "Укажите имя или IP-адрес брокера без протокола и порта.";

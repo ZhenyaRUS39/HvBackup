@@ -24,7 +24,7 @@ using var generated = csr.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1),
 using var cert = new X509Certificate2(generated.Export(X509ContentType.Pfx));
 var config = new MqttSettings
 {
-    Host = "127.0.0.1", Port = port, Tls = false, Publish = true, AllowStart = true,
+    Host = "127.0.0.1", Port = port, Tls = false, HomeAssistant = true, Publish = true, AllowStart = true,
     Username = "backup", PasswordProtected = Dpapi.Protect("test-password"), Topic = "hvbackup/test"
 };
 var serverOptions = new MqttServerOptionsBuilder().WithDefaultEndpoint()
@@ -90,6 +90,8 @@ try
 {
     link.Status(new { state = "idle", vms = new[] { "Файлы" } });
     await Until(() => Seen("availability", "online") && Seen("status", "idle"));
+    Require(received.Any(x => x.Topic == config.DiscoveryTopic && x.Payload.Contains(config.Topic)),
+        "Home Assistant receives the base topic without credentials");
     await Send("""{"vm":"missing","requestId":"unknown"}""");
     await Until(() => Seen("ack", "unknown_vm"));
     Require(accepted == 0, "retained and unknown commands cannot start jobs");
@@ -125,7 +127,8 @@ try
     Require(accepted == 1, "reconnect, resubscription and duplicate protection");
     await Send("", true);
 }
-finally { await link.DisposeAsync(); }
+finally { await link.ChangeSettingsAsync(); }
+Require(await broker.GetRetainedMessageAsync(config.DiscoveryTopic) == null, "discovery removed on settings change");
 var offline = await broker.GetRetainedMessageAsync(config.Topic + "/availability");
 Require(offline != null && Encoding.UTF8.GetString(offline.Payload.ToArray()) == "offline", "offline after shutdown");
 var disabled = config with { Enabled = false };
@@ -152,7 +155,7 @@ try
     Require(received.All(x => !x.Payload.Contains("test-password")), "no password in messages");
 }
 finally { await readOnly.DisposeAsync(); }
-var commandOnly = new MqttLink(config with { Publish = false }, a => a(), Submit);
+var commandOnly = new MqttLink(config with { Publish = false, HomeAssistant = false }, a => a(), Submit);
 try
 {
     await Until(() => commandOnly.State == "Подключено");

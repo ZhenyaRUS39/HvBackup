@@ -29,7 +29,7 @@ public sealed partial class MainForm
     private static string ViewFile => Path.Combine(Profile, "view.txt");
 
     private sealed record LogLine(string Time, string Level, string Vm, string Storage, string Message, string Run);
-    private sealed record StorageRow(IReadOnlyList<DestinationInfo> Destinations, bool Low, string Capacity);
+    private sealed record StorageRow(IReadOnlyList<DestinationInfo> Destinations, bool Low, string Capacity, long? FreeBytes = null);
     private static string Stamp(DateTime? d) => d?.ToString("dd.MM.yyyy HH:mm") ?? "";
 
     private async Task OpenWorkspaceAsync()
@@ -342,7 +342,7 @@ public sealed partial class MainForm
                     var space = WorkspacePlan.Space(rule, vm.Bytes);
                     var note = rule.DeleteBeforeBackup && space.Low
                         ? " Оценка до удаления старых копий по лимиту." : "";
-                    result[vm.Name] = new(storage, space.Low, space.Text + note);
+                    result[vm.Name] = new(storage, space.Low, space.Text + note, space.FreeBytes);
                 }
                 catch (Exception ex) { AppLog.Warn($"Не удалось прочитать состояние «{vm.Name}»: {ex.Message}"); }
             }
