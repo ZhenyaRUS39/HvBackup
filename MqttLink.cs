@@ -20,6 +20,7 @@ internal sealed class MqttLink : IAsyncDisposable
         { SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest });
     private volatile string? _snapshot;
     private volatile bool _connected;
+    private volatile bool _withdrawDiscovery;
     private volatile string _state = "Подключение…";
     public string State => _state;
     public MqttSettings Config { get; }
@@ -114,6 +115,8 @@ internal sealed class MqttLink : IAsyncDisposable
                 _state = "Подключение…";
                 await ConnectAsync(client, Config, false, ct);
                 if (Config.Publish) await SendAsync(client, new("availability", "online", true), session.Token);
+                if (Config.HomeAssistant)
+                    await SendDiscoveryAsync(client, false, session.Token);
                 _state = "Подключено";
                 _connected = true;
                 delay = 2;
@@ -152,6 +155,8 @@ internal sealed class MqttLink : IAsyncDisposable
                     try
                     {
                         if (Config.Publish) await SendAsync(client, new("availability", "offline", true), timeout.Token);
+                        if (Config.HomeAssistant && _withdrawDiscovery)
+                            await SendDiscoveryAsync(client, true, timeout.Token);
                         await client.DisconnectAsync(new MqttClientDisconnectOptions(), timeout.Token);
                     }
                     catch { /* При разрыве соединения брокер опубликует Last Will. */ }
@@ -219,6 +224,23 @@ internal sealed class MqttLink : IAsyncDisposable
             _requests.Add(id, reply);
         }
         return reply;
+    }
+
+    private async Task SendDiscoveryAsync(IMqttClient client, bool remove, CancellationToken token)
+    {
+        var payload = remove ? "" : MqttProtocol.Json(new
+        {
+            host = Environment.MachineName, topic = Config.Topic, version = AppVersion.Value
+        });
+        var message = new MqttApplicationMessageBuilder().WithTopic(Config.DiscoveryTopic)
+            .WithPayload(payload).WithRetainFlag().WithQualityOfServiceLevel(Qos).Build();
+        await client.PublishAsync(message, token);
+    }
+
+    public Task ChangeSettingsAsync()
+    {
+        _withdrawDiscovery = true;
+        return DisposeAsync().AsTask();
     }
 
     public async ValueTask DisposeAsync()

@@ -29,7 +29,7 @@ public sealed partial class MainForm
     private static string ViewFile => Path.Combine(Profile, "view.txt");
 
     private sealed record LogLine(string Time, string Level, string Vm, string Storage, string Message, string Run);
-    private sealed record StorageRow(IReadOnlyList<DestinationInfo> Destinations, bool Low, string Capacity);
+    private sealed record StorageRow(IReadOnlyList<DestinationInfo> Destinations, bool Low, string Capacity, long? FreeBytes = null, long? NasBytes = null);
     private static string Stamp(DateTime? d) => d?.ToString("dd.MM.yyyy HH:mm") ?? "";
 
     private async Task OpenWorkspaceAsync()
@@ -194,6 +194,9 @@ public sealed partial class MainForm
     private void RefreshClock()
     {
         if (_mqtt?.Config.Publish == true && Environment.TickCount64 >= _nextMqttStatus) PublishMqttStatus();
+        if (!_preview && !_loading && _machines.Count > 0 && _settings.Mqtt.HomeAssistant &&
+            _mqtt?.Config.Publish == true && Environment.TickCount64 >= _nextCapacityCheck)
+            _ = ReadStorageAsync();
         var now = DateTime.Now;
         if (!_preview && _refreshed.Date != now.Date)
         {
@@ -324,12 +327,28 @@ public sealed partial class MainForm
         return copy;
     }
 
+    private long _nextCapacityCheck;
+
     private async Task ReadStorageAsync()
     {
+        _nextCapacityCheck = Environment.TickCount64 + 300_000;
         var version = ++_version;
         var settings = FrozenSettings();
         var vms = _machines.Select(m => (m.Name, Bytes: _history.For(m.Name)
             .LastOrDefault(r => r.Bytes > 0 && r.State == "ok" && r.Kind is not ("nas" or "ftp"))?.Bytes ?? m.DiskSizeBytes)).ToArray();
+        // Share a single bounded wait across all SMB targets, including disconnected servers.
+        var rules = vms.ToDictionary(vm => vm.Name, vm => settings.ForVm(vm.Name));
+        static (string, string, string) Target(AppSettings s) =>
+            (s.NetworkPath, s.NetworkUser, s.NetworkPasswordProtected);
+        var probes = rules.Values.Where(r => r.NetworkEnabled).DistinctBy(Target)
+            .ToDictionary(Target, r => Task.Run<long?>(() =>
+            {
+                try { return WorkspacePlan.NetworkAvailable(r); }
+                catch { return null; }
+            }));
+        if (probes.Count > 0)
+            await Task.WhenAny(Task.WhenAll(probes.Values), Task.Delay(2500));
+        if (IsDisposed || version != _version) return;
         var data = await Task.Run(() =>
         {
             var result = new Dictionary<string, StorageRow>(StringComparer.OrdinalIgnoreCase);
@@ -338,11 +357,12 @@ public sealed partial class MainForm
                 try
                 {
                     var storage = DestinationStore.Snapshot(settings, vm.Name);
-                    var rule = settings.ForVm(vm.Name);
-                    var space = WorkspacePlan.Space(rule, vm.Bytes);
+                    var rule = rules[vm.Name];
+                    var space = WorkspacePlan.Space(rule, vm.Bytes, nasProbe: () =>
+                        probes.TryGetValue(Target(rule), out var p) && p.IsCompletedSuccessfully ? p.Result : null);
                     var note = rule.DeleteBeforeBackup && space.Low
                         ? " Оценка до удаления старых копий по лимиту." : "";
-                    result[vm.Name] = new(storage, space.Low, space.Text + note);
+                    result[vm.Name] = new(storage, space.Low, space.Text + note, space.FreeBytes, space.NasBytes);
                 }
                 catch (Exception ex) { AppLog.Warn($"Не удалось прочитать состояние «{vm.Name}»: {ex.Message}"); }
             }

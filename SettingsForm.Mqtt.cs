@@ -9,6 +9,7 @@ public sealed partial class SettingsForm
     private readonly string? _selectedVm;
     private string MqttTopic => _mqttTopic.Text.Trim().TrimEnd('/');
     private readonly CheckBox _mqttEnabled = new() { Text = "Включить MQTT", AutoSize = true, Font = Theme.BodyBold };
+    private readonly CheckBox _haDiscovery = new() { Text = "Интеграция с Home Assistant · автообнаружение", AutoSize = true };
     private readonly CheckBox _mqttPublish = new() { Text = "Отправлять статусы и события", AutoSize = true };
     private readonly CheckBox _mqttCommands = new() { Text = "Разрешить запуск бэкапов по MQTT", AutoSize = true };
     private readonly CheckBox _mqttTls = new() { Text = "TLS с проверкой сертификата", AutoSize = true };
@@ -31,7 +32,9 @@ public sealed partial class SettingsForm
         AddRow(table, "Интеграция", _mqttEnabled, 28);
         AddRow(table, "Публикация", _mqttPublish, 27);
         AddRow(table, "Команды", _mqttCommands, 27);
-        AddRow(table, "Адрес брокера", _mqttHost, 36);
+        AddRow(table, "Home Assistant", _haDiscovery, 27);
+        _haDiscovery.CheckedChanged += (_, _) => { if (_haDiscovery.Checked) _mqttPublish.Checked = true; };
+        AddRow(table, "Адрес брокера", _mqttHost, 33);
         var endpoint = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = Padding.Empty };
         endpoint.Controls.AddRange([_mqttPort, _mqttTls]);
         _mqttTls.CheckedChanged += (_, _) =>
@@ -40,10 +43,10 @@ public sealed partial class SettingsForm
                 _mqttPort.Value = _mqttTls.Checked ? 8883 : 1883;
         };
         AddRow(table, "Порт", endpoint);
-        AddRow(table, "Пользователь", _mqttUser, 36);
-        AddRow(table, "Пароль", _mqttPass, 36);
-        AddRow(table, "Базовый топик", _mqttTopic, 36);
-        AddRow(table, "Подключение", _mqttStatus, 32);
+        AddRow(table, "Пользователь", _mqttUser, 33);
+        AddRow(table, "Пароль", _mqttPass, 33);
+        AddRow(table, "Базовый топик", _mqttTopic, 33);
+        AddRow(table, "Подключение", _mqttStatus, 28);
         var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, WrapContents = false };
         var guide = new RoundedButton { Text = "Команды и легенда", Width = 174,
             Appearance = RoundedButton.ButtonKind.Accent, Bold = true };
@@ -66,14 +69,14 @@ public sealed partial class SettingsForm
         };
         _probe.Click += async (_, _) => await ProbeMqttAsync();
         actions.Controls.AddRange([guide, copy, _probe]);
-        AddRow(table, "", actions, 40);
+        AddRow(table, "", actions, 38);
         AddRow(table, "Как запустить", new Label
         {
             Dock = DockStyle.Fill, Font = Theme.Small, ForeColor = Theme.TextSecondary, TextAlign = ContentAlignment.MiddleLeft,
             Text = "Выберите ВМ в окне «Команды и легенда». Скопируйте топик и JSON.\n" +
                 "Сохраните настройки и отправьте JSON из MQTT-клиента на тот же брокер.\n" +
                 "Для каждой новой копии нажимайте «Новый запрос»."
-        }, 54);
+        }, 45);
         var timer = new System.Windows.Forms.Timer { Interval = 700 };
         void UpdateStatus() => _mqttStatus.Text = !_mqttEnabled.Checked
             ? _settings.Mqtt.Enabled ? "MQTT отключится после сохранения." : "MQTT выключен."
@@ -83,7 +86,7 @@ public sealed partial class SettingsForm
         {
             bool enabled = _mqttEnabled.Checked;
             if (!enabled) _testing?.Cancel();
-            _mqttPublish.Enabled = _mqttCommands.Enabled = _mqttHost.Enabled = endpoint.Enabled =
+            _haDiscovery.Enabled = _mqttPublish.Enabled = _mqttCommands.Enabled = _mqttHost.Enabled = endpoint.Enabled =
                 _mqttUser.Enabled = _mqttPass.Enabled = _mqttTopic.Enabled = actions.Enabled = enabled;
             UpdateStatus();
         }
@@ -99,6 +102,7 @@ public sealed partial class SettingsForm
     private void LoadMqtt(MqttSettings m)
     {
         _mqttEnabled.Checked = m.Enabled;
+        _haDiscovery.Checked = m.HomeAssistant;
         _mqttPublish.Checked = m.Publish;
         _mqttCommands.Checked = m.AllowStart;
         _mqttHost.Text = m.Host;
@@ -118,7 +122,7 @@ public sealed partial class SettingsForm
         {
             Enabled = _mqttEnabled.Checked,
             Host = _mqttHost.Text.Trim(), Port = (int)_mqttPort.Value, Tls = _mqttTls.Checked,
-            Publish = _mqttPublish.Checked, AllowStart = _mqttCommands.Checked,
+            HomeAssistant = _haDiscovery.Checked, Publish = _mqttPublish.Checked, AllowStart = _mqttCommands.Checked,
             Username = _mqttUser.Text.Trim(), PasswordProtected = secret,
             Topic = MqttTopic
         };
