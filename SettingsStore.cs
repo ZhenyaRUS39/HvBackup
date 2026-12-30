@@ -69,7 +69,9 @@ public static class SettingsStore
     /// <summary>Блокировка записи: настройки пишутся и из окна, и из потока планировщика.</summary>
     private static readonly object SaveLock = new();
 
-    public static void Save(AppSettings settings)
+    public static void Save(AppSettings settings) => TrySave(settings);
+
+    internal static bool TrySave(AppSettings settings)
     {
         try
         {
@@ -94,7 +96,7 @@ public static class SettingsStore
                         {
                             // файл настроек мог быть занят другой программой — пробуем ещё раз
                             Thread.Sleep(80);
-                            if (!File.Exists(tmp)) break;
+                            if (!File.Exists(tmp)) return false;
                         }
                     }
                 }
@@ -114,7 +116,9 @@ public static class SettingsStore
         catch (Exception ex)
         {
             AppLog.Warn("Не удалось сохранить настройки: " + ex.Message);
+            return false;
         }
+        return true;
     }
 
     /// <summary>Переносит настройки из прежней пользовательской папки, если они там есть.</summary>

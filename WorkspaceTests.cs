@@ -100,6 +100,8 @@ internal static class WorkspaceTests
         options.SelectTab(4);
         check("Вкладка MQTT и отдельное разрешение команд", Children(options)
             .OfType<CheckBox>().Any(c => c.Text.Contains("запуск бэкапов по MQTT") && !c.Checked));
+        check("Управление заданиями MQTT требует дополнительного разрешения", Children(options)
+            .OfType<CheckBox>().Any(c => c.Text.Contains("Остановка, очередь и скорость") && !c.Checked && !c.Enabled));
         check("В настройках MQTT доступна легенда команд", Children(options)
             .OfType<Ui.RoundedButton>().Any(b => b.Text == "Команды и легенда"));
         check("Общий выключатель MQTT по умолчанию снят и проверка связи недоступна",

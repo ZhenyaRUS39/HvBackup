@@ -12,8 +12,8 @@ internal sealed class MqttLink : IAsyncDisposable
     private readonly CancellationTokenSource _stop = new();
     private readonly Task _worker;
     private readonly Action<Action> _post;
-    private readonly Func<MqttStart, MqttAck> _submit;
-    private readonly Dictionary<string, MqttAck> _requests = new(StringComparer.Ordinal);
+    private readonly Func<MqttCommand, MqttAck> _submit;
+    private readonly Dictionary<string, (MqttCommand Request, MqttAck Reply)> _requests = new(StringComparer.Ordinal);
     private readonly Queue<string> _order = new();
     private readonly record struct Packet(string Topic, string Body, bool Retain = false);
     private readonly Channel<Packet> _outbox = Channel.CreateBounded<Packet>(new BoundedChannelOptions(256)
@@ -25,7 +25,7 @@ internal sealed class MqttLink : IAsyncDisposable
     public string State => _state;
     public MqttSettings Config { get; }
 
-    public MqttLink(MqttSettings config, Action<Action> post, Func<MqttStart, MqttAck> submit, Task? previous = null)
+    public MqttLink(MqttSettings config, Action<Action> post, Func<MqttCommand, MqttAck> submit, Task? previous = null)
     {
         if (!config.Enabled) throw new InvalidOperationException("MQTT выключен.");
         Config = config;
@@ -80,9 +80,12 @@ internal sealed class MqttLink : IAsyncDisposable
             throw new IOException("Брокер отклонил подключение.");
         if (!config.CanStart) return;
         var subscribe = new MqttClientSubscribeOptionsBuilder()
-            .WithTopicFilter(MqttProtocol.StartTopic(config.Topic), Qos).Build();
-        var reply = await client.SubscribeAsync(subscribe, ct);
-        if (reply.Items.Count != 1 || (int)reply.Items.First().ResultCode >= 128)
+            .WithTopicFilter(MqttProtocol.StartTopic(config.Topic), Qos);
+        if (config.CanControl)
+            foreach (var action in new[] { "stop", "dequeue", "speed" })
+                subscribe.WithTopicFilter(config.Topic + "/command/" + action, Qos);
+        var reply = await client.SubscribeAsync(subscribe.Build(), ct);
+        if (reply.Items.Count != (config.CanControl ? 4 : 1) || reply.Items.Any(x => (int)x.ResultCode >= 128))
             throw new UnauthorizedAccessException("Брокер запретил подписку на команды.");
     }
 
@@ -187,9 +190,12 @@ internal sealed class MqttLink : IAsyncDisposable
 
     private async Task ReceiveAsync(MqttApplicationMessage message, CancellationToken ct)
     {
-        if (!Config.CanStart || message.Topic != MqttProtocol.StartTopic(Config.Topic) || message.Retain ||
-            ct.IsCancellationRequested) return;
-        var command = MqttStart.Parse(message.Payload);
+        var prefix = Config.Topic + "/command/";
+        if (!Config.CanStart || message.Retain || ct.IsCancellationRequested ||
+            !message.Topic.StartsWith(prefix, StringComparison.Ordinal)) return;
+        string action = message.Topic[prefix.Length..];
+        if (action != "start" && (!Config.CanControl || action is not ("stop" or "dequeue" or "speed"))) return;
+        var command = MqttCommand.Parse(message.Payload, action);
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _post(() =>
         {
@@ -210,18 +216,18 @@ internal sealed class MqttLink : IAsyncDisposable
         catch (OperationCanceledException) { }
     }
 
-    private MqttAck Accept(MqttStart command)
+    private MqttAck Accept(MqttCommand command)
     {
         var id = command.RequestId;
         if (id != null && _requests.TryGetValue(id, out var previous))
-            return string.Equals(previous.Vm, command.Vm, StringComparison.OrdinalIgnoreCase)
-                ? previous with { Duplicate = true } : command.Reject("request_id_conflict");
+            return previous.Request == command
+                ? previous.Reply with { Duplicate = true } : command.Reject("request_id_conflict");
         var reply = _submit(command);
         if (reply.Accepted && id != null)
         {
             if (_order.Count >= 512) _requests.Remove(_order.Dequeue());
             _order.Enqueue(id);
-            _requests.Add(id, reply);
+            _requests.Add(id, (command, reply));
         }
         return reply;
     }

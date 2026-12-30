@@ -78,7 +78,7 @@ internal sealed class MqttGuideForm : Form
 
         void Generate()
         {
-            payload.Text = vm.SelectedItem is string name && _topicError == null ? MqttStart.CreatePayload(name) : "";
+            payload.Text = vm.SelectedItem is string name && _topicError == null ? MqttCommand.CreatePayload(name) : "";
             copy.Enabled = payload.Text.Length != 0;
             next.Enabled = copy.Enabled;
             hint.Text = machines.Count == 0 ? "Нет доступных ВМ. Обновите список в диспетчере и откройте это окно снова."
@@ -144,8 +144,12 @@ internal sealed class MqttGuideForm : Form
     private static Control Replies()
     {
         var page = Page();
+        Heading(page, "Управление · отдельное разрешение в настройках MQTT");
+        Code(page, "command/stop", "Остановить текущее задание. Передайте vm, jobId из active и новый requestId.");
+        Code(page, "command/dequeue", "Снять одно ожидающее задание. Передайте vm, jobId из queue и новый requestId.");
+        Code(page, "command/speed", "Передайте vm, requestId и speedLimitMBps (0–100000). Ноль снимает лимит.");
         Heading(page, "Подтверждение команды  ·  ack");
-        Code(page, "accepted = true", "Задание принято. Отследите его выполнение по jobId в events.");
+        Code(page, "accepted = true", "Команда принята. Для заданий проверяйте события по jobId.");
         Code(page, "duplicate = true", "Этот запрос уже принят. Для новой копии создайте JSON с новым requestId.");
         Code(page, "accepted = false", "Команда отклонена. Найдите значение поля reason в списке ниже.");
         Heading(page, "Причины отказа  ·  reason");

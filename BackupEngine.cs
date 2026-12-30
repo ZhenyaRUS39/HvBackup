@@ -116,15 +116,18 @@ public sealed class BackupEngine
     /// <summary>Параметры приложения и правило текущей ВМ.</summary>
     private AppSettings _eff;
 
-    public BackupEngine(AppSettings settings, Action<string> log, Action<BackupProgress> progress)
+    private readonly Func<long>? _liveLimit;
+
+    public BackupEngine(AppSettings settings, Action<string> log, Action<BackupProgress> progress, Func<long>? liveLimit = null)
     {
+        _liveLimit = liveLimit;
         _settings = settings;
         _eff = settings;
         _log = log;
         _progress = progress;
     }
 
-    private long LimitBytes => (long)_eff.SpeedLimitMBps * 1024 * 1024;
+    private long LimitBytes => _liveLimit?.Invoke() ?? (long)_eff.SpeedLimitMBps * 1024 * 1024;
 
     private void Phase(string phase, bool indeterminate = true)
         => _progress(new BackupProgress { Phase = phase, Indeterminate = indeterminate, Done = _progressDone, Total = _progressTotal });
@@ -282,7 +285,7 @@ public sealed class BackupEngine
                 Phase($"Копирование: {Path.GetFileName(file.Source)}", indeterminate: false);
                 _log($"Копирование {file.Source} → {target} ({ThrottledCopier.FormatBytes(file.Size)}).");
 
-                var done = await ThrottledCopier.CopyFileAsync(file.Source, target, LimitBytes, aggregate, ct);
+                var done = await ThrottledCopier.CopyFileAsync(file.Source, target, LimitBytes, aggregate, ct, _liveLimit);
                 result.Bytes += done;
                 _progressDone += done;
                 aggregate.Base = _progressDone;
@@ -476,7 +479,7 @@ public sealed class BackupEngine
                 MakeRoom(vm, "nas", dest, ct);
                 ct.ThrowIfCancellationRequested();
                 await NetworkShare.MirrorAsync(work, dest, LimitBytes,
-                    new MirrorProgress(this, "Копирование в сетевую папку", _progressTotal), ct);
+                    new MirrorProgress(this, "Копирование в сетевую папку", _progressTotal), ct, _liveLimit);
             }
 
             _log($"Скопировано в сетевую папку: {dest}");
@@ -559,7 +562,7 @@ public sealed class BackupEngine
                 ct.ThrowIfCancellationRequested();
                 var remoteFile = CombineRemote(partial, relative);
                 await ftp.EnsureDirectoryAsync(remoteFile[..remoteFile.LastIndexOf('/')]);
-                await ftp.UploadFileAsync(file.FullName, remoteFile, LimitBytes, progress, ct);
+                await ftp.UploadFileAsync(file.FullName, remoteFile, LimitBytes, progress, ct, _liveLimit);
                 progress.Base += file.Length;
                 _log($"FTP: загружен {relative} ({ThrottledCopier.FormatBytes(file.Length)}).");
             }
@@ -822,7 +825,7 @@ public sealed class BackupEngine
                 _progressDone = 0;
                 _log($"Переносим экспорт в папку копий с ограничением {ThrottledCopier.FormatBytes(LimitBytes)}/с.");
                 await ThrottledCopier.CopyDirectoryAsync(tmp, work, LimitBytes,
-                    new MirrorProgress(this, "Перенос копии в папку копий (с ограничением скорости)", bytes), ct);
+                    new MirrorProgress(this, "Перенос копии в папку копий (с ограничением скорости)", bytes), ct, _liveLimit);
                 result.Bytes = bytes;
             }
             else

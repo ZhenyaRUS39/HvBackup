@@ -291,7 +291,7 @@ public sealed class FtpClient : IDisposable
     // ─────────────────────────────── Операции ───────────────────────────────
 
     public async Task UploadFileAsync(string localPath, string remotePath, long limitBytesPerSec,
-        IProgress<long>? progress, CancellationToken ct)
+        IProgress<long>? progress, CancellationToken ct, Func<long>? liveLimit = null)
     {
         var fi = new FileInfo(localPath);
         var data = await OpenDataConnectionAsync();
@@ -317,7 +317,7 @@ public sealed class FtpClient : IDisposable
 
             var buffer = new byte[256 * 1024];
             long sent = 0;
-            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var pacer = new TransferPacer(limitBytesPerSec, liveLimit);
             await using (var fs = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.Read,
                              256 * 1024, useAsync: true))
             {
@@ -326,12 +326,7 @@ public sealed class FtpClient : IDisposable
                 {
                     await stream.WriteAsync(buffer.AsMemory(0, read), ct).AsTask().WaitAsync(Timeout, ct);
                     sent += read;
-                    if (limitBytesPerSec > 0)
-                    {
-                        var expected = (double)sent / limitBytesPerSec;
-                        var delay = (expected - sw.Elapsed.TotalSeconds) * 1000.0;
-                        if (delay > 1) await Task.Delay((int)Math.Min(delay, 2000), ct);
-                    }
+                    await pacer.WaitAsync(sent, ct);
                     progress?.Report(sent);
                 }
             }

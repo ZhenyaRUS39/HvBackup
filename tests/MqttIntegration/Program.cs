@@ -14,6 +14,22 @@ using MQTTnet.Server;
 
 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
 var ct = deadline.Token;
+var rate = 1L;
+var pace = new TransferPacer(rate, () => Interlocked.Read(ref rate));
+var waiting = pace.WaitAsync(1024, ct).AsTask();
+Require(!waiting.IsCompleted, "low limit throttles transfers");
+Interlocked.Exchange(ref rate, 0);
+await waiting.WaitAsync(TimeSpan.FromSeconds(3), ct);
+Require(waiting.IsCompletedSuccessfully, "limit can be removed during a transfer");
+using (var cancel = new CancellationTokenSource(50))
+{
+    try
+    {
+        await new TransferPacer(1, null).WaitAsync(1024, cancel.Token);
+        throw new Exception("expected cancellation");
+    }
+    catch (OperationCanceledException) { Require(cancel.IsCancellationRequested, "stop interrupts throttling"); }
+}
 var port = FreePort();
 var tlsPort = FreePort();
 while (tlsPort == port) tlsPort = FreePort();
@@ -24,7 +40,7 @@ using var generated = csr.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1),
 using var cert = new X509Certificate2(generated.Export(X509ContentType.Pfx));
 var config = new MqttSettings
 {
-    Host = "127.0.0.1", Port = port, Tls = false, HomeAssistant = true, Publish = true, AllowStart = true,
+    Host = "127.0.0.1", Port = port, Tls = false, HomeAssistant = true, Publish = true, AllowStart = true, AllowControl = true,
     Username = "backup", PasswordProtected = Dpapi.Protect("test-password"), Topic = "hvbackup/test"
 };
 var serverOptions = new MqttServerOptionsBuilder().WithDefaultEndpoint()
@@ -74,13 +90,15 @@ await sender.ConnectAsync(publisher, ct);
 await sender.SubscribeAsync(new MqttClientSubscribeOptionsBuilder()
     .WithTopicFilter(config.Topic + "/ack", MqttQualityOfServiceLevel.AtLeastOnce)
     .WithTopicFilter(config.Topic + "/events", MqttQualityOfServiceLevel.AtLeastOnce).Build(), ct);
-var command = MqttStart.CreatePayload("Файлы");
-var requestId = MqttStart.Parse(new ReadOnlySequence<byte>(Encoding.UTF8.GetBytes(command)))!.RequestId;
+var command = MqttCommand.CreatePayload("Файлы");
+var requestId = MqttCommand.Parse(new ReadOnlySequence<byte>(Encoding.UTF8.GetBytes(command)))!.RequestId;
 await Send(command, true);
 var queue = new BackupQueue();
 var accepted = 0;
-MqttAck Submit(MqttStart request)
+MqttAck Submit(MqttCommand request)
 {
+    if (request.Action == "speed") return new(request.RequestId, request.Vm, null, null, SpeedLimitMBps: request.SpeedLimitMBps);
+    if (request.Action is "stop" or "dequeue") return new(request.RequestId, request.Vm, request.JobId, null);
     var answer = queue.StartFromMqtt(request, ["Файлы"], null);
     if (answer.Accepted) Interlocked.Increment(ref accepted);
     return answer;
@@ -102,7 +120,7 @@ try
     var confirmation = replies.Single(r => r.Topic == config.Topic + "/ack" && r.Body.GetProperty("accepted").GetBoolean()).Body;
     await Send("""{"vm":"Файлы","requestId":"other-request"}""");
     await Until(() => Seen("ack", "busy"));
-    await Send(MqttProtocol.Json(new MqttStart("Other", requestId)));
+    await Send(MqttProtocol.Json(new MqttCommand("Other", requestId)));
     await Until(() => Seen("ack", "request_id_conflict"));
     var job = queue.Take() ?? throw new Exception("job missing");
     Require(job.Kind == "mqtt" && job.Vm == "Файлы" && job.RequestId == requestId &&
@@ -125,6 +143,16 @@ try
     await Send(command);
     await Until(() => received.Count(x => x.Topic == config.Topic + "/ack" && x.Payload.Contains("duplicate\":true")) >= 2);
     Require(accepted == 1, "reconnect, resubscription and duplicate protection");
+    await Send(MqttProtocol.Json(new MqttCommand("Файлы", "speed-id", "speed", SpeedLimitMBps: 12)), action: "speed");
+    await Until(() => Seen("ack", "speed-id") && Seen("ack", "speedLimitMBps"));
+    foreach (string action in new[] { "stop", "dequeue" })
+    {
+        var req = new MqttCommand("Файлы", action + "-id", action, job.Id);
+        await Send(MqttProtocol.Json(req), action: action);
+        await Until(() => Seen("ack", action + "-id"));
+    }
+    await Send(MqttProtocol.Json(new MqttCommand("Файлы", "speed-id", "stop", job.Id)), action: "stop");
+    await Until(() => received.Any(x => x.Payload.Contains("speed-id") && x.Payload.Contains("request_id_conflict")));
     await Send("", true);
 }
 finally { await link.ChangeSettingsAsync(); }
@@ -169,8 +197,8 @@ finally { await commandOnly.DisposeAsync(); }
 await broker.StopAsync(new MqttServerStopOptionsBuilder().Build());
 Console.WriteLine("PASS MQTT integration");
 
-async Task Send(string json, bool retain = false) =>
-    await sender.PublishAsync(new MqttApplicationMessageBuilder().WithTopic(config.Topic + "/command/start")
+async Task Send(string json, bool retain = false, string action = "start") =>
+    await sender.PublishAsync(new MqttApplicationMessageBuilder().WithTopic(config.Topic + "/command/" + action)
         .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce).WithRetainFlag(retain).WithPayload(json).Build(), ct);
 
 bool Seen(string topic, string value) => received.Any(x => x.Topic == config.Topic + "/" + topic && x.Payload.Contains(value));

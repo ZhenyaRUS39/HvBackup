@@ -448,6 +448,7 @@ public sealed partial class MainForm
                 var token = _cts.Token;
                 var id = _progressGate.Begin();
                 var settings = FrozenSettings();
+                job.LimitMBps = settings.PerVmSettings(job.Vm)?.SpeedLimitMBps ?? settings.SpeedLimitMBps;
                 SetStatus($"{job.Label} · {job.Vm}");
                 var result = new BackupResult();
                 try
@@ -466,8 +467,8 @@ public sealed partial class MainForm
                     _mqtt?.Event("started", job);
                     PublishMqttStatus();
                     result = await Task.Run(() => job.Retry
-                        ? DestinationStore.RetryAsync(settings, job.Vm, job.Kind, AppLog.Info, p => PostProgress(p, id), token)
-                        : new BackupEngine(settings, AppLog.Info, p => PostProgress(p, id)).RunAsync(job.Vm, token), token);
+                        ? DestinationStore.RetryAsync(settings, job.Vm, job.Kind, AppLog.Info, p => PostProgress(p, id), token, job.LimitBytes)
+                        : new BackupEngine(settings, AppLog.Info, p => PostProgress(p, id), job.LimitBytes).RunAsync(job.Vm, token), token);
                 }
                 catch (OperationCanceledException) { result.Cancelled = true; }
                 catch (Exception ex) { result.Error = ex.Message; }

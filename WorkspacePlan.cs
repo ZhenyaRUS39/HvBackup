@@ -7,6 +7,9 @@ namespace HvBackup;
 internal sealed record PendingJob(string Vm, string Kind, string? RequestId = null)
 {
     public string Id { get; init; } = Guid.NewGuid().ToString("N");
+    private volatile int _limit;
+    internal int LimitMBps { get => _limit; set => _limit = value; }
+    internal long LimitBytes() => (long)_limit * 1024 * 1024;
     public bool Retry => Kind is "nas" or "ftp";
     public string Label => Kind switch
     {
@@ -39,8 +42,20 @@ internal sealed class BackupQueue
     }
     public bool Remove(string id) => _items.RemoveAll(j => j.Id == id) > 0;
 
-    public MqttAck StartFromMqtt(MqttStart request, IEnumerable<string> machines, PendingJob? active)
+    public PendingJob? ControlTarget(MqttCommand request, PendingJob? active)
     {
+        bool Matches(PendingJob job) => job.Id == request.JobId && job.Vm == request.Vm;
+        return request.Action switch
+        {
+            "stop" when active != null && Matches(active) => active,
+            "dequeue" => _items.FirstOrDefault(Matches),
+            _ => null
+        };
+    }
+
+    public MqttAck StartFromMqtt(MqttCommand request, IEnumerable<string> machines, PendingJob? active)
+    {
+        if (request.Action != "start") return request.Reject("invalid_payload");
         var vm = machines.FirstOrDefault(name => name.Equals(request.Vm, StringComparison.OrdinalIgnoreCase));
         if (vm == null) return request.Reject("unknown_vm");
         var job = new PendingJob(vm, "mqtt", request.RequestId);

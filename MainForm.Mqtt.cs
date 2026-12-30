@@ -29,16 +29,53 @@ public sealed partial class MainForm
             AppLog.Warn("MQTT отключён. " + error);
             return;
         }
-        _mqtt = new MqttLink(config, PostToUi, StartFromMqtt, _closingMqtt);
+        _mqtt = new MqttLink(config, PostToUi, SubmitMqtt, _closingMqtt);
         PublishMqttStatus();
     }
 
     // Метод вызывается в UI-потоке, как и обычная кнопка создания копии.
-    private MqttAck StartFromMqtt(MqttStart request)
+    private MqttAck SubmitMqtt(MqttCommand request)
     {
         if (_preview || _lifetime.IsCancellationRequested || !_settings.Mqtt.CanStart ||
             _mqtt?.Config != _settings.Mqtt || _error.Length != 0 || _loading && _machines.Count == 0)
             return request.Reject("unavailable");
+        if (request.Action != "start")
+        {
+            if (!_settings.Mqtt.CanControl) return request.Reject("control_disabled");
+            if (request.Action == "speed")
+            {
+                if (!_machines.Any(m => m.Name == request.Vm)) return request.Reject("unknown_vm");
+                if (Application.OpenForms.OfType<VmSettingsForm>().Any(f => f.VmName == request.Vm))
+                    return request.Reject("settings_busy");
+                var ack = request.SaveSpeed(_settings, SettingsStore.TrySave, _active);
+                if (!ack.Accepted) return ack;
+                AppLog.Info($"MQTT. Лимит копирования «{request.Vm}» — {ack.SpeedLimitMBps} МБ/с (0 — без лимита).");
+                _dirty = true;
+                PublishMqttStatus();
+                return ack;
+            }
+            var target = _queue.ControlTarget(request, _active);
+            if (target == null) return request.Reject("job_changed");
+            if (request.Action == "stop")
+            {
+                if (_cts == null || _cts.IsCancellationRequested) return request.Reject("job_changed");
+                _btnStop.Enabled = false;
+                _btnStop.Text = "Завершение…";
+                _cts.Cancel();
+                _mqtt.Event("stopping", target);
+                AppLog.Info($"MQTT. Запрошена остановка «{target.Vm}», задание {target.Id}.");
+            }
+            else
+            {
+                if (!_queue.Remove(target.Id)) return request.Reject("job_changed");
+                _mqtt.Event("removed", target);
+                AppLog.Info($"MQTT. Задание {target.Id} для «{target.Vm}» снято с очереди.");
+                PostToUi(StartQueue);
+            }
+            _dirty = true;
+            PublishMqttStatus();
+            return new(request.RequestId, target.Vm, target.Id, null);
+        }
         if (_mcp.Jobs.All.Any(j => j.Status == "running" &&
             j.VmName.Equals(request.Vm, StringComparison.OrdinalIgnoreCase))) return request.Reject("busy");
         var reply = _queue.StartFromMqtt(request, _machines.Select(m => m.Name), _active);
@@ -78,13 +115,14 @@ public sealed partial class MainForm
             _mqtt.Status(new
             {
                 time = DateTimeOffset.UtcNow, host = Environment.MachineName, version = AppVersion.Value,
-                commandsEnabled = _settings.Mqtt.CanStart,
+                commandsEnabled = _settings.Mqtt.CanStart, controlEnabled = _settings.Mqtt.CanControl,
                 state = busy ? "running" : _restoring ? "restoring" : _error.Length > 0 ? "error" :
                     _loading ? "loading" : _queue.Items.Count > 0 ? "queued" : "idle",
                 active = _active == null ? null : new
                 {
                     vm = _active.Vm, jobId = _active.Id, source = _active.Kind, _active.RequestId,
-                    startedUtc = _started.ToUniversalTime(), progress = _mqttProgress
+                    startedUtc = _started.ToUniversalTime(), progress = _mqttProgress,
+                    stopping = _cts?.IsCancellationRequested == true, speedLimitMBps = _active.LimitMBps
                 },
                 mcp = running.Select(j => new { vm = j.VmName, jobId = j.Id, startedUtc = j.Started.ToUniversalTime() }),
                 queue = _queue.Items.Select(j => new { vm = j.Vm, jobId = j.Id, source = j.Kind, j.RequestId }),
@@ -96,6 +134,7 @@ public sealed partial class MainForm
                     return new
                     {
                         vm = m.Name, power = m.State, auto, nextUtc = auto ? _scheduler.NextRunFor(m.Name)?.ToUniversalTime() : null,
+                        speedLimitMBps = _settings.PerVmSettings(m.Name)?.SpeedLimitMBps ?? _settings.SpeedLimitMBps,
                         lastStartUtc = previous?.Start.ToUniversalTime(), lastResult = previous?.State,
                         lowSpace = storage?.Low, freeBytes = _settings.Mqtt.HomeAssistant ? storage?.FreeBytes : null,
                         destinations = storage?.Destinations.Where(d => d.Enabled).Select(d => new

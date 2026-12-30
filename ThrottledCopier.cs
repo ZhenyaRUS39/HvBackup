@@ -29,6 +29,32 @@ public sealed class ActionProgress<T> : IProgress<T>
     public void Report(T value) => _action(value);
 }
 
+// При изменении лимита начинаем отсчёт заново, без накопленного долга за уже скопированные байты.
+internal sealed class TransferPacer(long initial, Func<long>? current)
+{
+    private long _limit = initial;
+    private long _base;
+    private readonly Stopwatch _clock = Stopwatch.StartNew();
+
+    public async ValueTask WaitAsync(long total, CancellationToken ct)
+    {
+        while (true)
+        {
+            var limit = current?.Invoke() ?? _limit;
+            if (limit != _limit)
+            {
+                _limit = limit;
+                _base = total;
+                _clock.Restart();
+            }
+            if (limit <= 0) return;
+            double delay = (total - _base) * 1000.0 / limit - _clock.Elapsed.TotalMilliseconds;
+            if (delay < 1) return;
+            await Task.Delay((int)Math.Min(delay, 200), ct).ConfigureAwait(false);
+        }
+    }
+}
+
 /// <summary>Копирование файла с ограничением средней скорости (МБ/с).</summary>
 public static class ThrottledCopier
 {
@@ -43,7 +69,7 @@ public static class ThrottledCopier
         string target,
         long limitBytesPerSec,
         IProgress<CopyProgress>? progress,
-        CancellationToken ct)
+        CancellationToken ct, Func<long>? liveLimit = null)
     {
         var sw = Stopwatch.StartNew();
         long done = 0;
@@ -61,6 +87,7 @@ public static class ThrottledCopier
             FileShare.None, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
 
         var buffer = new byte[BufferSize];
+        var pacer = new TransferPacer(limitBytesPerSec, liveLimit);
         var lastReport = 0L;
         while (true)
         {
@@ -71,14 +98,7 @@ public static class ThrottledCopier
             await output.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
             done += read;
 
-            if (limitBytesPerSec > 0)
-            {
-                // Держим среднюю скорость: ждём, пока фактически прошедшее время догонит ожидаемое.
-                var expected = (double)done / limitBytesPerSec;
-                var delayMs = (expected - sw.Elapsed.TotalSeconds) * 1000.0;
-                if (delayMs > 1)
-                    await Task.Delay((int)Math.Min(delayMs, 2000), ct).ConfigureAwait(false);
-            }
+            await pacer.WaitAsync(done, ct).ConfigureAwait(false);
 
             // Отчёты — не чаще 4 раз в секунду: иначе окно забивается сообщениями.
             var now = sw.ElapsedMilliseconds;
@@ -111,7 +131,7 @@ public static class ThrottledCopier
         string targetDir,
         long limitBytesPerSec,
         IProgress<CopyProgress>? progress,
-        CancellationToken ct)
+        CancellationToken ct, Func<long>? liveLimit = null)
     {
         Directory.CreateDirectory(targetDir);
 
@@ -132,7 +152,7 @@ public static class ThrottledCopier
             // Отчёт по файлу складываем с уже скопированными байтами каталога,
             // иначе прогресс по большому VHDX не виден до конца файла.
             var inner = new DirectoryProgress(progress, done, total, sw);
-            var copied = await CopyFileAsync(file, target, limitBytesPerSec, inner, ct).ConfigureAwait(false);
+            var copied = await CopyFileAsync(file, target, limitBytesPerSec, inner, ct, liveLimit).ConfigureAwait(false);
             done += copied;
         }
 

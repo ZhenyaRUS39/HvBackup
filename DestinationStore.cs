@@ -290,7 +290,7 @@ internal static class DestinationStore
     }, ct);
 
     public static Task<BackupResult> RetryAsync(AppSettings settings, string vmName, string kind, Action<string> log,
-        Action<BackupProgress> progress, CancellationToken ct) => Task.Run(async () =>
+        Action<BackupProgress> progress, CancellationToken ct, Func<long>? liveLimit = null) => Task.Run(async () =>
     {
         var timer = Stopwatch.StartNew();
         var result = new BackupResult();
@@ -317,7 +317,7 @@ internal static class DestinationStore
                 throw;
             }
             result.Bytes = BackupEngine.DirectorySize(item.Folder);
-            var engine = new BackupEngine(eff, log, progress);
+            var engine = new BackupEngine(eff, log, progress, liveLimit);
             result.Error = await engine.SendAsync(vmName, kind, item.Folder, ct);
             result.Ok = result.Error.Length == 0;
             if (result.Ok) engine.FinishLocal(vmName, result);

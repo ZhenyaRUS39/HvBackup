@@ -70,13 +70,13 @@ public static class NetworkShare
 
     /// <summary>Копирует содержимое каталога в сетевую папку с ограничением скорости.</summary>
     public static async Task<long> MirrorAsync(string sourceDir, string destinationDir, long limitBytesPerSec,
-        IProgress<CopyProgress>? progress, CancellationToken ct)
+        IProgress<CopyProgress>? progress, CancellationToken ct, Func<long>? liveLimit = null)
     {
         // В ротацию попадают только полностью перенесённые каталоги.
         var partial = destinationDir + ".partial-" + Guid.NewGuid().ToString("N");
         try
         {
-            var bytes = await ThrottledCopier.CopyDirectoryAsync(sourceDir, partial, limitBytesPerSec, progress, ct)
+            var bytes = await ThrottledCopier.CopyDirectoryAsync(sourceDir, partial, limitBytesPerSec, progress, ct, liveLimit)
                 .ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             if (File.Exists(Path.Combine(sourceDir, CopySafety.ManifestFile)))
