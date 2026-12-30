@@ -73,19 +73,29 @@ internal sealed class MqttLink : IAsyncDisposable
         return builder.Build();
     }
 
+    private static IEnumerable<string> Commands(MqttSettings config)
+    {
+        yield return "start";
+        if (config.Publish) yield return "refresh";
+        if (config.CanEditRules) yield return "rule";
+        if (!config.CanControl) yield break;
+        yield return "stop";
+        yield return "dequeue";
+        yield return "speed";
+    }
+
     private static async Task ConnectAsync(IMqttClient client, MqttSettings config, bool probe, CancellationToken ct)
     {
         var result = await client.ConnectAsync(Options(config, probe), ct);
         if (result.ResultCode != MqttClientConnectResultCode.Success)
             throw new IOException("Брокер отклонил подключение.");
         if (!config.CanStart) return;
-        var subscribe = new MqttClientSubscribeOptionsBuilder()
-            .WithTopicFilter(MqttProtocol.StartTopic(config.Topic), Qos);
-        if (config.CanControl)
-            foreach (var action in new[] { "stop", "dequeue", "speed" })
-                subscribe.WithTopicFilter(config.Topic + "/command/" + action, Qos);
+        var commands = Commands(config).ToArray();
+        var subscribe = new MqttClientSubscribeOptionsBuilder();
+        foreach (var action in commands)
+            subscribe.WithTopicFilter(config.Topic + "/command/" + action, Qos);
         var reply = await client.SubscribeAsync(subscribe.Build(), ct);
-        if (reply.Items.Count != (config.CanControl ? 4 : 1) || reply.Items.Any(x => (int)x.ResultCode >= 128))
+        if (reply.Items.Count != commands.Length || reply.Items.Any(x => (int)x.ResultCode >= 128))
             throw new UnauthorizedAccessException("Брокер запретил подписку на команды.");
     }
 
@@ -194,7 +204,7 @@ internal sealed class MqttLink : IAsyncDisposable
         if (!Config.CanStart || message.Retain || ct.IsCancellationRequested ||
             !message.Topic.StartsWith(prefix, StringComparison.Ordinal)) return;
         string action = message.Topic[prefix.Length..];
-        if (action != "start" && (!Config.CanControl || action is not ("stop" or "dequeue" or "speed"))) return;
+        if (!Commands(Config).Contains(action)) return;
         var command = MqttCommand.Parse(message.Payload, action);
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _post(() =>

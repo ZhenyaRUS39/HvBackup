@@ -148,6 +148,10 @@ internal sealed class MqttGuideForm : Form
         Code(page, "command/stop", "Остановить текущее задание. Передайте vm, jobId из active и новый requestId.");
         Code(page, "command/dequeue", "Снять одно ожидающее задание. Передайте vm, jobId из queue и новый requestId.");
         Code(page, "command/speed", "Передайте vm, requestId и speedLimitMBps (0–100000). Ноль снимает лимит.");
+        Code(page, "command/refresh", "Передайте только новый requestId. Дождитесь его в refreshId в status после опроса Hyper-V.");
+        Code(page, "command/rule", "Укажите vm, requestId и rule. Включите разрешение на изменение расписаний ВМ.");
+        Code(page, "rule", "Пример на пн и пт по часам сервера — {\"mode\":\"weekly\",\"days\":\"1,5\",\"time\":\"03:00\"}.");
+        Code(page, "off / interval / daily / weekly", "Выключить / каждые minutes минут / ежедневно / по дням. Второе время — second.");
         Heading(page, "Подтверждение команды  ·  ack");
         Code(page, "accepted = true", "Команда принята. Для заданий проверяйте события по jobId.");
         Code(page, "duplicate = true", "Этот запрос уже принят. Для новой копии создайте JSON с новым requestId.");

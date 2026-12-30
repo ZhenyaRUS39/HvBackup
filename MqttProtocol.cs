@@ -15,6 +15,8 @@ public sealed record MqttSettings
     public bool HomeAssistant { get; init; }
     internal string DiscoveryTopic => "hvbackup/discovery/" + ClientId;
     public bool Publish { get; init; }
+    public bool AllowRules { get; init; }
+    internal bool CanEditRules => CanStart && AllowRules && Publish;
     public bool AllowControl { get; init; }
     internal bool CanControl => CanStart && AllowControl;
     public bool AllowStart { get; init; }
@@ -51,9 +53,21 @@ public sealed record MqttSettings
 internal sealed record MqttCommand(string Vm, string? RequestId,
     [property: JsonIgnore] string Action = "start",
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? JobId = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? SpeedLimitMBps = null)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? SpeedLimitMBps = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] MqttRule? Rule = null)
 {
     internal MqttAck Reject(string reason) => new(RequestId, Vm, null, reason);
+
+    internal MqttAck SaveRule(AppSettings settings, Func<AppSettings, bool> save)
+    {
+        if (Action != "rule" || Rule?.Valid() != true) return Reject("invalid_payload");
+        var updated = new AppSettings();
+        updated.CopyFrom(settings);
+        Rule.Apply(updated, Vm);
+        if (!save(updated)) return Reject("save_failed");
+        Rule.Apply(settings, Vm);
+        return new(RequestId, Vm, null, null, Action: "rule", Rule: Rule);
+    }
 
     internal MqttAck SaveSpeed(AppSettings settings, Func<AppSettings, bool> save, PendingJob? active)
     {
@@ -92,8 +106,15 @@ internal sealed record MqttCommand(string Vm, string? RequestId,
             if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
             string? vm = null, id = null, job = null;
             int? speed = null;
+            MqttRule? rule = null;
             foreach (var p in doc.RootElement.EnumerateObject())
             {
+                if (action == "rule" && p.NameEquals("rule") && rule == null)
+                {
+                    rule = MqttRule.Parse(p.Value);
+                    if (rule == null) return null;
+                    continue;
+                }
                 if (action == "speed" && p.NameEquals("speedLimitMBps") && speed == null &&
                     p.Value.ValueKind == JsonValueKind.Number && p.Value.TryGetInt32(out int n) && n is >= 0 and <= 100000)
                 {
@@ -109,10 +130,12 @@ internal sealed record MqttCommand(string Vm, string? RequestId,
                          Guid.TryParseExact(value, "N", out _)) job = value;
                 else return null;
             }
+            if (action == "refresh" && id != null && vm == null) return new("", id, action);
             if (vm == null) return null;
             return action switch
             {
                 "start" => new(vm, id),
+                "rule" when id != null && rule != null => new(vm, id, action, Rule: rule),
                 "stop" or "dequeue" when id != null && job != null => new(vm, id, action, job),
                 "speed" when id != null && speed != null => new(vm, id, action, SpeedLimitMBps: speed),
                 _ => null
@@ -122,9 +145,9 @@ internal sealed record MqttCommand(string Vm, string? RequestId,
     }
 }
 
-internal sealed record MqttAck(string? RequestId, string? Vm, string? JobId, string? Reason, bool Duplicate = false, int? SpeedLimitMBps = null)
+internal sealed record MqttAck(string? RequestId, string? Vm, string? JobId, string? Reason, bool Duplicate = false, int? SpeedLimitMBps = null, string? Action = null, MqttRule? Rule = null)
 {
-    public bool Accepted => Reason == null && (JobId != null || SpeedLimitMBps != null);
+    public bool Accepted => Reason == null && (JobId != null || SpeedLimitMBps != null || Action == "refresh" || Action == "rule" && Rule != null);
 }
 
 internal static class MqttProtocol
