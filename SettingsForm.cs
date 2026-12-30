@@ -154,6 +154,9 @@ public sealed partial class SettingsForm : Form
         homeAssistant.Click += (_, _) => OpenGuide("HvBackup.HomeAssistant.pdf");
         guides.Controls.AddRange([windows, homeAssistant]);
         AddRow(table, "Инструкции (PDF)", guides, 42);
+        // Свободная высота остаётся под кнопками, не растягивая строку с подписью.
+        table.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        table.RowCount = table.RowStyles.Count;
 
         page.Controls.Add(table);
         return page;
@@ -169,15 +172,18 @@ public sealed partial class SettingsForm : Form
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "HvBackup", "Guides"));
             var path = Path.Combine(dir.FullName, name);
             // Не заменяем уже открытую копию, если содержимое не изменилось.
-            using var data = new MemoryStream();
-            pdf.CopyTo(data);
-            var bytes = data.ToArray();
-            if (!File.Exists(path) || !File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes))
+            var bytes = new byte[pdf.Length];
+            pdf.ReadExactly(bytes);
+            var cached = new FileInfo(path);
+            if (!cached.Exists || cached.Length != bytes.Length || !File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes))
             {
                 var temp = Path.Combine(dir.FullName, Path.GetRandomFileName());
-                using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write))
-                    output.Write(bytes);
-                try { File.Move(temp, path, overwrite: true); }
+                try
+                {
+                    using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write))
+                        output.Write(bytes);
+                    File.Move(temp, path, overwrite: true);
+                }
                 finally { File.Delete(temp); }
             }
             Process.Start(new ProcessStartInfo { FileName = path, UseShellExecute = true });
